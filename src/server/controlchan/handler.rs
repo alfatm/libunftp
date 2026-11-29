@@ -38,6 +38,10 @@ where
     pub tls_configured: bool,
     pub passive_ports: RangeInclusive<u16>,
     pub passive_host: PassiveHost,
+    /// The control loop's channel, with room for one message. Send on it only from a task the handler
+    /// spawns: the handler runs in the control loop's own task, so a send from its body waits for the loop
+    /// to receive whenever another task's message holds the slot, and the loop waits for the handler. A
+    /// handler that answers from its body pushes its message to the session's `loop_msgs` instead.
     pub tx_control_chan: Sender<ControlChanMsg>,
     pub local_addr: std::net::SocketAddr,
     pub storage_features: u32,

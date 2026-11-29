@@ -42,7 +42,7 @@ Incoming FTP lines follow this path:
 3. The command becomes an `Event`.
 4. A middleware chain applies metrics, logging, FTPS policy, authentication policy, active/passive-mode policy, and notifications.
 5. `PrimaryEventHandler` selects the command-specific `CommandHandler`.
-6. The handler returns an FTP `Reply` or sends an internal message for asynchronous completion.
+6. The handler returns an FTP `Reply` or sends an internal message for asynchronous completion. It sends on `tx_control_chan` only from a task it spawns: the handler runs in the control loop's own task, and the channel holds one message, so a send from the handler's body deadlocks whenever another task's message fills the slot. A handler that answers from its body pushes its message to the session's `loop_msgs`, which the loop handles right after the handler's reply.
 
 FTP commands normally have:
 
