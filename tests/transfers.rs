@@ -742,6 +742,30 @@ async fn quit_during_a_transfer_is_answered_after_it() {
     assert_eq!(client.reply().await, "221 Bye!");
 }
 
+// A NOOP sent during a transfer is answered after the transfer's final reply: answered at once, its 200 would
+// come before the 226, where a client reading replies in order takes it for the transfer's reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn noop_during_a_transfer_is_answered_after_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-noop.txt");
+    let (_seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    client.stat().await;
+    client.send("NOOP").await;
+    release.send(()).unwrap();
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "200 Successfully did nothing");
+}
+
 // A transfer command that waits for a data connection the client then replaces with another one can never
 // run. It is answered with 425 (RFC 959, section 5.4, lists it among the replies that may follow the 150)
 // before the reply to the PASV that replaced its data connection, so that a client reading replies in order
