@@ -1525,6 +1525,49 @@ async fn abor_during_the_data_connections_tls_handshake_is_answered_at_once() {
     assert!(untouched(&name), "the backend saw the download aborted during the handshake");
 }
 
+// The upload twin of the test above: ABOR read during the data connection's TLS handshake aborts the
+// upload before the backend's put is called, rather than calling it with a reader that fails at once. The
+// 426 is the aborted upload's final reply, written once its task has ended, so the backend has seen the
+// upload by then if put was called for it at all. The upload after it shows the session goes on as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_during_the_data_connections_tls_handshake_keeps_the_upload_from_the_backend() {
+    initialize();
+    let mut client = Client::login_to(FTPS_ADDR).await;
+    client.command("PBSZ 0", "200 OK").await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    let name = format!("{HELD}-upload-aborted-in-handshake.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let (answered, server_answered) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let data = HeldAfterServerAnswers {
+        stream: tcp_pasv_connect(addr).await.unwrap(),
+        answered: Some(answered),
+        release: Some(released),
+    };
+    let handshake = tokio::spawn(tls_connector().connect(ServerName::try_from("localhost").unwrap(), data));
+    tokio::time::timeout(PATIENCE, server_answered)
+        .await
+        .expect("the server did not answer the hello in time")
+        .unwrap();
+    client.send("ABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    release.send(()).unwrap();
+    // The handshake ends in a closed connection: the server closed it on ABOR.
+    let _ = tokio::time::timeout(PATIENCE, handshake).await.expect("the handshake did not end in time");
+
+    let addr = client.pasv().await;
+    client.command("STOR uploaded-after-abor.txt", "150 Ready to receive data").await;
+    let mut data = tls_pasv_connect(addr).await;
+    data.write_all(b"after").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(client.reply().await, "226 File successfully written");
+    assert!(untouched(&name), "the backend saw the upload aborted during the handshake");
+}
+
 // STOU stores a new file under a name the server picks, so a REST before it has nothing to resume, and
 // the upload is written from offset 0. STOR after the same REST is handed the offset, and a STOR after the
 // STOU is not: STOU consumed it.
