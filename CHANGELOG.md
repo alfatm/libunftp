@@ -10,6 +10,10 @@
   urgent data (Python's `ftplib`, lftp's Synch) keeps all its bytes and is answered.
 - Reject a command line whose text exceeds 8192 bytes with `500` and close the connection, also when its newline
   arrives in the same read; previously only a buffered line without a newline was rejected.
+- unftp-core: Document what `StorageBackend::put` receives: the meaning of `start_pos` for `STOR`,
+  `REST` and `APPE`, and the `ConnectionAborted` read error that tells an upload aborted by `ABOR`
+  from a finished one. Document that `StorageBackend::metadata` answers a missing file with
+  `PermanentFileNotAvailable` and nothing else, because `APPE` writes from offset 0 on that kind.
 
 ### libunftp 0.25.1
 

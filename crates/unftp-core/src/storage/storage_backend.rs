@@ -207,6 +207,15 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
 
     /// Returns metadata for the path, or an error if it cannot be accessed.
     ///
+    /// Answer a path that does not exist with [`ErrorKind::PermanentFileNotAvailable`], and use
+    /// that kind for nothing else. `APPE` reads the size of its file here to know where to append:
+    /// it takes `PermanentFileNotAvailable` to mean that the file does not exist, and so writes
+    /// from offset 0, replacing whatever is there; it refuses the upload on any other error. A
+    /// backend that answers `PermanentFileNotAvailable` for a file it failed to read, or that the
+    /// user may write but not read, has `APPE` overwrite that file from its first byte. Answer
+    /// those with the kind that fits, such as [`ErrorKind::PermissionDenied`] or
+    /// [`ErrorKind::LocalError`].
+    ///
     /// [`Metadata`]: crate::storage::Metadata
     async fn metadata<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P) -> Result<Self::Metadata>;
 
@@ -316,8 +325,26 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     async fn get<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P, start_pos: u64) -> Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>>;
 
     /// Writes all bytes from `input` to `path`, beginning at `start_pos`, and returns the number of
-    /// bytes written. For FTP `REST` uploads, honor nonzero offsets when advertising
-    /// [`FEATURE_RESTART`].
+    /// bytes written.
+    ///
+    /// `start_pos` is the offset at which the first byte read from `input` belongs; the bytes
+    /// before it are kept:
+    ///
+    /// - `STOR` and `STOU` pass 0: the file is created, or written over from its start.
+    /// - `STOR` after `REST <n>` passes `n`. `REST` is accepted only when this backend advertises
+    ///   [`FEATURE_RESTART`].
+    /// - `APPE` passes the length [`metadata`](Self::metadata) reported for the file, or 0 when it
+    ///   answered [`ErrorKind::PermanentFileNotAvailable`]. `APPE` is accepted whatever the backend
+    ///   advertises, so a backend that cannot write at a nonzero offset must refuse one rather than
+    ///   write from 0, which would replace the file.
+    ///
+    /// `input` reaches EOF when the client closes the data connection after the last byte. When
+    /// the client aborts the transfer with `ABOR`, the next read from `input` fails with
+    /// [`std::io::ErrorKind::ConnectionAborted`] instead, as does every read after it, so that the
+    /// backend can tell an aborted upload from a finished one and discard what it received. The
+    /// server answers an aborted upload with `426` whatever `put` returns. A read that fails
+    /// otherwise, as when the connection is reset, carries the data connection's error; return an
+    /// error then, and the server answers with its kind's reply.
     async fn put<P: AsRef<Path> + Send + Debug, R: tokio::io::AsyncRead + Send + Sync + Unpin + 'static>(
         &self,
         user: &User,
