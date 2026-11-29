@@ -275,6 +275,17 @@ fn fs_metadata_says_not_available_only_for_a_missing_file() {
     let missing = rt.block_on(fs.metadata(&user, "/missing.txt")).unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::PermanentFileNotAvailable);
     assert_eq!(rt.block_on(fs.metadata(&user, "/locked/kept.txt")).unwrap().len(), 4);
+    let under_a_file = rt.block_on(fs.metadata(&user, "/locked/kept.txt/x")).unwrap_err();
+    assert_eq!(under_a_file.kind(), ErrorKind::PermanentFileNotAvailable, "a path below a file names nothing");
+
+    // A name longer than the filesystem allows (ENAMETOOLONG) is not a missing file: it is refused as a
+    // name, permanently, and not with the retryable 451 of a local error.
+    let too_long = rt.block_on(fs.metadata(&user, format!("/{}", "n".repeat(300)))).unwrap_err();
+    assert_eq!(too_long.kind(), ErrorKind::FileNameNotAllowedError);
+    // Nor is a path through a symbolic link loop (ELOOP), which is a local error for now (see `stat_failure`).
+    std::os::unix::fs::symlink("loop", root.path().join("loop")).unwrap();
+    let looped = rt.block_on(fs.metadata(&user, "/loop/x")).unwrap_err();
+    assert_ne!(looped.kind(), ErrorKind::PermanentFileNotAvailable, "{looped:?}");
 
     std::fs::set_permissions(root.path().join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
     let hidden = rt.block_on(fs.metadata(&user, "/locked/kept.txt"));

@@ -81,6 +81,10 @@ fn stat_failure(err: io::Error) -> Error {
         // A parent that is not a directory leaves nothing at the path either.
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => ErrorKind::PermanentFileNotAvailable,
         io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+        // A name too long for the filesystem: asking again will not help, so not the retryable 451.
+        io::ErrorKind::InvalidFilename => ErrorKind::FileNameNotAllowedError,
+        // A symbolic link loop (ELOOP) is permanent too, but lands here: std names it only through the
+        // unstable `FilesystemLoop`, and this crate does not depend on libc for the raw error number.
         _ => ErrorKind::LocalError,
     };
     Error::new(kind, err)
