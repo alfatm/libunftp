@@ -37,9 +37,9 @@ where
         let logger = args.logger;
         match session.data_cmd_tx.take() {
             Some(tx) => {
-                // Queued before the next command is read, so that the data channel gets it before an ABOR
-                // that follows it.
-                let sent = tx.try_send(DataChanCmd::Stor { path, start_pos: 0 });
+                // Queued, and registered as the session's transfer, before the next command is read, so
+                // that an ABOR right behind it reaches it.
+                let sent = session.queue_transfer(&tx, DataChanCmd::Stor { path, start_pos: 0 });
                 if let Err(err) = sent {
                     slog::warn!(logger, "STOU: could not send Stor command over data channel. {}", err);
                     return Ok(Reply::new(ReplyCode::CantOpenDataConnection, "No data connection established"));

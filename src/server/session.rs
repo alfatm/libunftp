@@ -3,7 +3,7 @@
 
 use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::metrics;
-use crate::server::chancomms::DataChanCmd;
+use crate::server::chancomms::{self, DataChanCmd, QueuedCommand, TransferHandle};
 use crate::server::failed_logins::FailedLoginsCache;
 use crate::server::switchboard::SocketAddrPair;
 use crate::server::switchboard::SwitchboardKey;
@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
 use unftp_core::auth::UserDetail;
 use unftp_core::storage::{Metadata, StorageBackend};
 
@@ -71,14 +71,16 @@ where
     pub username: Option<String>,
     // The storage back-end instance.
     pub storage: Arc<Storage>,
-    // The control loop uses this to send commands to the data loop
-    pub data_cmd_tx: Option<Sender<DataChanCmd>>,
-    // The data loop uses this receive messages from the control loop
-    pub data_cmd_rx: Option<Receiver<DataChanCmd>>,
-    // The control loop uses this to ask the data loop to exit.
-    pub data_abort_tx: Option<Sender<()>>,
-    // The data loop listens to this so it can know when to exit.
-    pub data_abort_rx: Option<Receiver<()>>,
+    // The control loop uses this to send a transfer command to the data connection the client set up
+    // last. Taken by the transfer command.
+    pub data_cmd_tx: Option<Sender<QueuedCommand>>,
+    // The data loop of that data connection receives its command from this. Taken once the client
+    // opens the data connection.
+    pub data_cmd_rx: Option<Receiver<QueuedCommand>>,
+    // The transfer command handed to a data connection and not yet answered with its final reply.
+    pub transfer: Option<TransferHandle>,
+    // The id of the last transfer handed to a data connection.
+    last_transfer_id: u64,
     // This may not be needed here...
     pub control_msg_tx: Option<Sender<ControlChanMsg>>,
     // The socket address of the client on the control channel
@@ -105,9 +107,6 @@ where
     // The starting byte for a STOR or RETR command. Set by the _Restart of Interrupted Transfer (REST)_
     // command to support resume functionality.
     pub start_pos: u64,
-    // Tells if the data loop is running. The control channel need to know if the data channel is
-    // busy so that it doesn't time out while the session is still in progress.
-    pub data_busy: bool,
     // The client certificate chain if it was received.
     pub cert_chain: Option<Vec<unftp_core::auth::ClientCert>>,
     // The failed logins cache can monitor successive failed logins and apply a policy to deter brute force attacks.
@@ -130,8 +129,8 @@ where
             storage,
             data_cmd_tx: None,
             data_cmd_rx: None,
-            data_abort_tx: None,
-            data_abort_rx: None,
+            transfer: None,
+            last_transfer_id: 0,
             control_msg_tx: None,
             source,
             control_connection: None,
@@ -144,7 +143,6 @@ where
             data_tls: false,
             collect_metrics: false,
             start_pos: 0,
-            data_busy: false,
             cert_chain: None,
             failed_logins: None,
             binder: None,
@@ -185,10 +183,44 @@ where
         self
     }
 
-    /// Tells if a transfer command was handed to a data connection that is still open, that is, if a
-    /// transfer is in progress.
+    /// Tells if a transfer command was handed to a data connection that is open, that is, if a transfer
+    /// is in progress. The control channel does not time out then.
     pub fn transfer_in_progress(&self) -> bool {
-        self.data_busy && self.data_cmd_tx.is_none()
+        self.transfer.as_ref().is_some_and(|transfer| transfer.connected)
+    }
+
+    /// Hands `command` to the data connection `tx` sends to and registers it as the session's transfer,
+    /// so that ABOR can reach it. Nothing is registered if the data connection is gone.
+    pub fn queue_transfer(&mut self, tx: &Sender<QueuedCommand>, command: DataChanCmd) -> Result<(), TrySendError<QueuedCommand>> {
+        let id = self.last_transfer_id.wrapping_add(1);
+        // The data loop takes the receiver from the session once the client opens the data connection.
+        let connected = self.data_cmd_rx.is_none();
+        let (handle, abort) = chancomms::transfer_handle(id, connected);
+        tx.try_send(QueuedCommand { command, abort })?;
+        self.last_transfer_id = id;
+        self.transfer = Some(handle);
+        Ok(())
+    }
+
+    /// Ends the transfer `id`, if it is still the session's transfer, and tells how many ABORs it has to
+    /// answer.
+    pub fn end_transfer(&mut self, id: u64) -> Option<usize> {
+        if self.transfer.as_ref().is_none_or(|transfer| transfer.id() != id) {
+            return None;
+        }
+        self.transfer.take().map(|transfer| transfer.aborts())
+    }
+
+    /// Drops a transfer command that waits for a data connection the client has not opened, along with
+    /// the receiver it waits in, so that the data connection is closed if the client opens it later.
+    /// Tells if there was one.
+    pub fn cancel_queued_transfer(&mut self) -> bool {
+        if self.transfer.as_ref().is_none_or(|transfer| transfer.connected) {
+            return false;
+        }
+        self.transfer = None;
+        self.data_cmd_rx = None;
+        true
     }
 }
 

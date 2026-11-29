@@ -39,6 +39,9 @@ const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/s
 const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/server.key");
 const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.pem");
 
+/// The same server, closing a control connection idle for a second.
+const IMPATIENT_ADDR: &str = "127.0.0.1:2159";
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -271,13 +274,16 @@ impl StorageBackend<DefaultUser> for TestStorage {
     }
 }
 
-async fn run_with_test_storage(addr: &'static str, ftps: bool) {
+async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_timeout: Option<u64>) {
     let mut builder = ServerBuilder::new(Box::new(|| TestStorage))
         .authenticator(Arc::new(TestAuthenticator {}))
         .greeting("Welcome test")
         .active_passive_mode(ActivePassiveMode::ActiveAndPassive);
     if ftps {
         builder = builder.ftps(CERTS, KEY);
+    }
+    if let Some(secs) = idle_session_timeout {
+        builder = builder.idle_session_timeout(secs);
     }
     let server = builder.build().unwrap();
     server.listen(addr).await.unwrap();
@@ -291,7 +297,11 @@ fn initialize() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
         std::thread::spawn(move || {
             runtime.block_on(async {
-                tokio::join!(run_with_test_storage(ADDR, false), run_with_test_storage(FTPS_ADDR, true));
+                tokio::join!(
+                    run_with_test_storage(ADDR, false, None),
+                    run_with_test_storage(FTPS_ADDR, true, None),
+                    run_with_test_storage(IMPATIENT_ADDR, false, Some(1)),
+                );
             })
         });
     });
@@ -486,7 +496,8 @@ async fn abor_during_retr_is_answered_after_the_transfer() {
 
 // With no transfer in progress, ABOR gets a single 226: with no data connection, with one the client has
 // not opened or that waits for a command, and after a transfer is done. The NOOP shows that no second
-// reply follows.
+// reply follows. The data connection is closed (RFC 959, section 4.1.3), even one the client opens only
+// after the ABOR.
 #[tokio::test(flavor = "current_thread")]
 async fn abor_with_no_transfer_gets_a_single_226() {
     initialize();
@@ -498,12 +509,13 @@ async fn abor_with_no_transfer_gets_a_single_226() {
     let addr = client.pasv().await;
     client.command("ABOR", "226 Closed data channel").await;
     client.command("NOOP", "200 Successfully did nothing").await;
+    assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, "");
 
+    let addr = client.pasv().await;
     let data = tcp_pasv_connect(addr).await.unwrap();
-    client.send("ABOR").await;
-    assert!(client.reply().await.starts_with("226 "));
+    client.command("ABOR", "226 Closed data channel").await;
     client.command("NOOP", "200 Successfully did nothing").await;
-    drop(data);
+    assert_eq!(read_to_end(data).await, "");
 
     let addr = client.pasv().await;
     client.command("RETR content.txt", "150 Sending data").await;
@@ -576,10 +588,12 @@ async fn appe_fails_when_the_size_of_the_file_cannot_be_read() {
     drop(data);
 }
 
-// A new data connection set up during a transfer would replace the channels to it, so that an ABOR could
-// no longer reach it. PASV, EPSV and PORT are refused until the transfer is done.
-#[tokio::test(flavor = "current_thread")]
-async fn no_new_data_connection_during_a_transfer() {
+// RFC 959 lists no 425 among the replies to PASV, and a client may set up the data connection of its next
+// transfer while the last one is still running: lftp, out of its sync mode, sends the next PASV without
+// waiting for the 226. PASV, EPSV and PORT during a transfer are answered as at any other time, the
+// transfer runs on to its end, and the data connection set up last carries the next transfer.
+#[tokio::test(flavor = "multi_thread")]
+async fn pasv_epsv_and_port_during_a_transfer_leave_it_running() {
     initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-download-busy.txt");
@@ -591,18 +605,90 @@ async fn no_new_data_connection_during_a_transfer() {
     let mut first = [0_u8; CONTENT.len() / 2];
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
 
-    client.command("PASV", "425 A transfer is in progress").await;
-    client.command("EPSV", "425 A transfer is in progress").await;
+    client.pasv().await;
+    client.send("EPSV").await;
+    let reply = client.reply().await;
+    assert!(reply.starts_with("229 Entering Extended Passive Mode"), "unexpected reply {reply:?}");
     let active = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = active.local_addr().unwrap().port();
     client
-        .command(&format!("PORT 127,0,0,1,{},{}", port >> 8, port & 0xff), "425 A transfer is in progress")
+        .command(&format!("PORT 127,0,0,1,{},{}", port >> 8, port & 0xff), "200 PORT command successful")
         .await;
 
     release.send(()).unwrap();
-    read_to_end(data).await;
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+
+    let (active_data, _) = tokio::time::timeout(PATIENCE, active.accept()).await.unwrap().unwrap();
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(active_data).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A data connection set up during an upload does not take the upload's place: ABOR still reaches the
+// upload and aborts it (RFC 959, section 4.1.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_after_a_pasv_during_an_upload_aborts_the_upload() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{WATCHED}-aborted-after-pasv.txt");
+    let (mut seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"partial").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+
     client.pasv().await;
+    client.send("ABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+}
+
+// A transfer command that waits for a data connection the client then replaces with another one can never
+// run. It is answered with 425 (RFC 959, section 5.4, lists it among the replies that may follow the 150),
+// after the reply to the PASV that replaced its data connection, and the new one carries the next transfer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_whose_data_connection_a_pasv_replaced_gets_425() {
+    initialize();
+    let mut client = Client::login().await;
+
+    client.pasv().await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    let addr = client.pasv().await;
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// The control connection does not time out while its transfer is in progress, however long the transfer
+// takes. A session idle as long on the same server does: logged in after the busy session's last
+// command, it times out after the busy session would have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_does_not_time_out_while_its_transfer_is_in_progress() {
+    initialize();
+    let mut busy = Client::login_to(IMPATIENT_ADDR).await;
+    let name = format!("{HELD}-download-long.txt");
+    let (_seen, release) = probe(&name);
+
+    let addr = busy.pasv().await;
+    busy.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    let mut idle = Client::login_to(IMPATIENT_ADDR).await;
+    assert_eq!(idle.reply().await, "221 Session timed out. Closing control connection");
+
+    release.send(()).unwrap();
+    read_to_end(data).await;
+    assert_eq!(busy.reply().await, "226 Successfully sent");
 }
 
 // A data connection whose TLS handshake fails cannot carry the transfer. RFC 959 section 5.4 lists 425

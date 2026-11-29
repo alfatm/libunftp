@@ -1,9 +1,6 @@
 //! Contains code pertaining to the FTP *data* channel
 
-use super::{
-    chancomms::{ControlChanMsg, DataChanMsg},
-    tls::FtpsConfig,
-};
+use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::server::controlchan::{Reply, ReplyCode};
 use crate::server::session::SharedSession;
 use crate::{
@@ -11,7 +8,7 @@ use crate::{
     storage::{Error, ErrorKind, Metadata, StorageBackend},
 };
 
-use crate::server::chancomms::DataChanCmd;
+use crate::server::chancomms::{AbortSubscription, DataChanCmd, QueuedCommand};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -21,6 +18,10 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
 use crate::metrics;
+
+/// How long a data connection waits for its transfer command.
+// TODO: Use configured timeout
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug)]
 struct DataCommandExecutor<Storage, User>
@@ -36,8 +37,6 @@ where
     pub cwd: PathBuf,
     pub ftps_mode: FtpsConfig,
     pub logger: slog::Logger,
-    pub data_cmd_rx: Option<Receiver<DataChanCmd>>,
-    pub data_abort_rx: Option<Receiver<()>>,
 }
 
 use std::fmt;
@@ -147,31 +146,30 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
     }
 }
 
-/// Waits for `put`, an upload reading from an [`AbortableReader`]. If ABOR arrives on `data_abort_rx`
-/// first, tells the reader through `abort_tx` and still waits for the backend to return. The flag tells
-/// if ABOR arrived.
-async fn until_complete_or_aborted<F: Future>(put: F, abort_tx: oneshot::Sender<()>, data_abort_rx: &mut Receiver<()>) -> (F::Output, bool) {
+/// Waits for `put`, an upload reading from an [`AbortableReader`]. If ABOR arrives first, tells the
+/// reader through `abort_tx` and still waits for the backend to return.
+async fn until_complete_or_aborted<F: Future>(put: F, abort_tx: oneshot::Sender<()>, abort: &mut AbortSubscription) -> F::Output {
     let mut put = std::pin::pin!(put);
     tokio::select! {
-        // When the upload is done and ABOR is waiting too, the upload keeps its result, and the ABOR finds
-        // nothing in progress.
+        // When the upload is done and ABOR is waiting too, the upload keeps its result, and the ABOR gets
+        // only its 226.
         biased;
-        result = &mut put => (result, false),
-        Some(()) = data_abort_rx.recv() => {
+        result = &mut put => result,
+        () = abort.requested() => {
             let _ = abort_tx.send(());
-            (put.await, true)
+            put.await
         }
     }
 }
 
 /// The reply to ABOR. It follows the reply to the transfer that ABOR aborted, if any (RFC 959,
 /// section 4.1.3).
-fn abor_reply() -> Reply {
+pub(crate) fn abor_reply() -> Reply {
     Reply::new(ReplyCode::ClosingDataConnection, "Closed data channel")
 }
 
 /// The reply to a transfer that ABOR aborted (RFC 959, section 4.1.3).
-fn transfer_aborted_reply() -> Reply {
+pub(crate) fn transfer_aborted_reply() -> Reply {
     Reply::new(ReplyCode::ConnectionClosed, "Connection closed; transfer aborted")
 }
 
@@ -194,12 +192,27 @@ async fn send_reply(tx: &Sender<ControlChanMsg>, logger: &slog::Logger, reply: R
     }
 }
 
-/// Answers a transfer command whose data connection could not be set up, such as one on which the
+/// The answer to a transfer command whose data connection could not be set up, such as one on which the
 /// client's TLS handshake failed. RFC 959 section 5.4 lists 425 among the replies that may follow the
 /// 150 of a transfer command.
-async fn data_connection_failed(tx: &Sender<ControlChanMsg>, logger: &slog::Logger, command: &str, err: std::io::Error) {
+fn data_connection_failed(logger: &slog::Logger, command: &str, err: std::io::Error) -> ControlChanMsg {
     slog::warn!(logger, "Could not open the data connection for {}: {:?}", command, err);
-    send_reply(tx, logger, Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection")).await;
+    ControlChanMsg::CommandChannelReply(Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection"))
+}
+
+/// Waits on a data connection for its transfer command, up to [`COMMAND_TIMEOUT`]. Gives up as soon as
+/// no command can come any more: the channel closes once the client has set up another data
+/// connection, or has sent ABOR, before sending one.
+async fn wait_for_command(logger: &slog::Logger, cmd_rx: &mut Receiver<QueuedCommand>) -> Option<QueuedCommand> {
+    tokio::select! {
+        queued = cmd_rx.recv() => queued,
+        () = tokio::time::sleep(COMMAND_TIMEOUT) => {
+            slog::warn!(logger, "Data channel connection timed out");
+            cmd_rx.close();
+            // A command sent as the wait ran out is registered as the session's transfer, so it still runs.
+            cmd_rx.try_recv().ok()
+        }
+    }
 }
 
 impl<Storage, User> DataCommandExecutor<Storage, User>
@@ -208,84 +221,48 @@ where
     Storage::Metadata: Metadata,
     User: UserDetail + 'static,
 {
-    async fn execute(mut self, session_arc: SharedSession<Storage, User>) {
-        let mut data_cmd_rx = self.data_cmd_rx.take().unwrap();
-        let mut data_abort_rx = self.data_abort_rx.take().unwrap();
+    /// Runs the transfer command and answers it. The transfer ends, as far as the session is concerned,
+    /// before its final reply goes out, so that a command the client sends once it has read the reply
+    /// finds no transfer in progress. Each ABOR received for the transfer is answered after that reply.
+    async fn execute(self, queued: QueuedCommand, session_arc: SharedSession<Storage, User>) {
+        let QueuedCommand { command, mut abort } = queued;
+        let p = command.path().unwrap_or_default();
+        slog::debug!(self.logger, "Data channel command received: {:?}", command; "path" => p);
         let control_msg_tx = self.control_msg_tx.clone();
         let logger = self.logger.clone();
-        let mut timeout_delay = Box::pin(tokio::time::sleep(std::time::Duration::from_secs(5 * 60)));
-        // TODO: Use configured timeout
-        tokio::select! {
-            // When a command and the ABOR that follows it are both waiting, the command runs, and the ABOR
-            // then aborts it rather than replacing it.
-            biased;
-            Some(command) = data_cmd_rx.recv() => {
-                self.handle_incoming(DataChanMsg::ExternalCommand(command), &mut data_abort_rx).await;
-            },
-            Some(_) = data_abort_rx.recv() => {
-                self.handle_incoming(DataChanMsg::Abort, &mut data_abort_rx).await;
-            },
-            _ = &mut timeout_delay => {
-                slog::warn!(self.logger, "Data channel connection timed out");
+        let reply = self.execute_command(command, &mut abort).await;
+        let aborts = session_arc.lock().await.end_transfer(abort.id()).unwrap_or(0);
+        if let Some(reply) = reply {
+            let sent = control_msg_tx.send(reply).await;
+            if let Err(err) = sent {
+                slog::warn!(logger, "Could not send the reply to the transfer to the control channel: {:?}", err);
             }
-        };
-        // An ABOR that the command did not take finds nothing in progress, and only gets a 226 (RFC 959,
-        // section 4.1.3). Once the channel is closed, the ABOR handler answers any later ABOR itself.
-        data_abort_rx.close();
-        while let Some(()) = data_abort_rx.recv().await {
+        }
+        for _ in 0..aborts {
             send_reply(&control_msg_tx, &logger, abor_reply()).await;
         }
-        let mut session = session_arc.lock().await;
-        session.data_busy = false;
     }
 
+    /// Runs the transfer command and tells what to answer it with, if anything.
     #[tracing_attributes::instrument]
-    async fn handle_incoming(self, incoming: DataChanMsg, data_abort_rx: &mut Receiver<()>) {
-        match incoming {
-            DataChanMsg::Abort => {
-                slog::info!(self.logger, "Data channel abort received");
-                send_reply(&self.control_msg_tx, &self.logger, abor_reply()).await;
-            }
-            DataChanMsg::ExternalCommand(command) => {
-                let p = command.path().unwrap_or_default();
-                slog::debug!(self.logger, "Data channel command received: {:?}", command; "path" => p);
-                self.execute_command(command, data_abort_rx).await;
-            }
-        }
-    }
-
-    #[tracing_attributes::instrument]
-    async fn execute_command(self, cmd: DataChanCmd, data_abort_rx: &mut Receiver<()>) {
+    async fn execute_command(self, cmd: DataChanCmd, abort: &mut AbortSubscription) -> Option<ControlChanMsg> {
         match cmd {
-            DataChanCmd::Retr { path, start_pos } => {
-                self.exec_retr(path, start_pos).await;
-            }
-            DataChanCmd::Stor { path, start_pos } => {
-                self.exec_stor(path, start_pos, data_abort_rx).await;
-            }
-            DataChanCmd::Appe { path } => {
-                self.exec_appe(path, data_abort_rx).await;
-            }
-            DataChanCmd::List { path, .. } => {
-                self.exec_list_variant(path, ListCommand::List).await;
-            }
-            DataChanCmd::Nlst { path } => {
-                self.exec_list_variant(path, ListCommand::Nlst).await;
-            }
-            DataChanCmd::Mlsd { path } => {
-                self.exec_mlsd(path).await;
-            }
+            DataChanCmd::Retr { path, start_pos } => Some(self.exec_retr(path, start_pos).await),
+            DataChanCmd::Stor { path, start_pos } => Some(self.exec_stor(path, start_pos, abort).await),
+            DataChanCmd::Appe { path } => Some(self.exec_appe(path, abort).await),
+            DataChanCmd::List { path, .. } => self.exec_list_variant(path, ListCommand::List).await,
+            DataChanCmd::Nlst { path } => self.exec_list_variant(path, ListCommand::Nlst).await,
+            DataChanCmd::Mlsd { path } => Some(self.exec_mlsd(path).await),
         }
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_retr(self, path: String, start_pos: u64) {
+    async fn exec_retr(self, path: String, start_pos: u64) -> ControlChanMsg {
         let path = self.cwd.join(path);
-        let tx: Sender<ControlChanMsg> = self.control_msg_tx.clone();
         let output = Self::writer(self.socket, self.ftps_mode, "retr").await;
         let mut output = match output {
             Ok(output) => output,
-            Err(err) => return data_connection_failed(&tx, &self.logger, "RETR", err).await,
+            Err(err) => return data_connection_failed(&self.logger, "RETR", err),
         };
 
         let start_time = Instant::now();
@@ -324,14 +301,9 @@ where
                     metrics::inc_transferred("retr", "success");
                 }
 
-                if let Err(err) = tx
-                    .send(ControlChanMsg::SentData {
-                        bytes: bytes_copied,
-                        path: path.to_string_lossy().to_string(),
-                    })
-                    .await
-                {
-                    slog::error!(self.logger, "Could not notify control channel of successful RETR: {:?}", err);
+                ControlChanMsg::SentData {
+                    bytes: bytes_copied,
+                    path: path.to_string_lossy().to_string(),
                 }
             }
             Err(err) => {
@@ -370,29 +342,26 @@ where
                     categorize_and_register_error(&self.logger, &err, "retr");
                 }
 
-                if let Err(err) = tx.send(ControlChanMsg::StorageError(err)).await {
-                    slog::warn!(self.logger, "Could not notify control channel of error with RETR: {:?}", err);
-                }
+                ControlChanMsg::StorageError(err)
             }
         }
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_stor(self, path: String, start_pos: u64, data_abort_rx: &mut Receiver<()>) {
+    async fn exec_stor(self, path: String, start_pos: u64, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.cwd.join(path);
-        let tx = self.control_msg_tx.clone();
 
         let input = Self::reader(self.socket, self.ftps_mode, "stor").await;
         let input = match input {
             Ok(input) => input,
-            Err(err) => return data_connection_failed(&tx, &self.logger, "STOR", err).await,
+            Err(err) => return data_connection_failed(&self.logger, "STOR", err),
         };
         let start_time = Instant::now();
         let (abort_tx, abort_rx) = oneshot::channel();
         let aborted = Arc::new(AtomicBool::new(false));
         let input = AbortableReader::new(input, abort_rx, Arc::clone(&aborted));
         let put = self.storage.put((*self.user).as_ref().unwrap(), input, path.clone(), start_pos);
-        let (put_result, abor_received) = until_complete_or_aborted(put, abort_tx, data_abort_rx).await;
+        let put_result = until_complete_or_aborted(put, abort_tx, abort).await;
         let duration = start_time.elapsed();
 
         match put_result {
@@ -409,7 +378,7 @@ where
                 if start_pos == 0 {
                     metrics::inc_transferred("stor", "client-interrupted");
                 }
-                send_reply(&tx, &self.logger, transfer_aborted_reply()).await;
+                ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
             }
             Ok(bytes) => {
                 slog::info!(
@@ -427,14 +396,9 @@ where
                     metrics::inc_transferred("stor", "success");
                 }
 
-                if let Err(err) = tx
-                    .send(ControlChanMsg::WrittenData {
-                        bytes,
-                        path: path.to_string_lossy().to_string(),
-                    })
-                    .await
-                {
-                    slog::error!(self.logger, "Could not notify control channel of successful STOR: {:?}", err);
+                ControlChanMsg::WrittenData {
+                    bytes,
+                    path: path.to_string_lossy().to_string(),
                 }
             }
             Err(err) => {
@@ -445,21 +409,14 @@ where
                     categorize_and_register_error(&self.logger, &err, "stor");
                 }
 
-                if let Err(err) = tx.send(ControlChanMsg::StorageError(err)).await {
-                    slog::error!(self.logger, "Could not notify control channel of error with STOR: {:?}", err);
-                }
+                ControlChanMsg::StorageError(err)
             }
-        }
-
-        if abor_received {
-            send_reply(&tx, &self.logger, abor_reply()).await;
         }
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_appe(self, path: String, data_abort_rx: &mut Receiver<()>) {
+    async fn exec_appe(self, path: String, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.cwd.join(&path);
-        let tx = self.control_msg_tx.clone();
 
         // Append at the current file size, or at 0 when the file does not exist. Any other failure
         // ends the command before data is read: starting at 0 would overwrite the file.
@@ -470,25 +427,21 @@ where
             Err(err) => {
                 slog::warn!(self.logger, "Could not get the size of {:?} to APPE to: {:?}", &path, err);
                 categorize_and_register_error(&self.logger, &err, "appe");
-                let sent = tx.send(ControlChanMsg::StorageError(err)).await;
-                if let Err(err) = sent {
-                    slog::error!(self.logger, "Could not notify control channel of error with APPE: {:?}", err);
-                }
-                return;
+                return ControlChanMsg::StorageError(err);
             }
         };
 
         let input = Self::reader(self.socket, self.ftps_mode, "appe").await;
         let input = match input {
             Ok(input) => input,
-            Err(err) => return data_connection_failed(&tx, &self.logger, "APPE", err).await,
+            Err(err) => return data_connection_failed(&self.logger, "APPE", err),
         };
         let start_time = Instant::now();
         let (abort_tx, abort_rx) = oneshot::channel();
         let aborted = Arc::new(AtomicBool::new(false));
         let input = AbortableReader::new(input, abort_rx, Arc::clone(&aborted));
         let put = self.storage.put((*self.user).as_ref().unwrap(), input, path.clone(), start_pos);
-        let (put_result, abor_received) = until_complete_or_aborted(put, abort_tx, data_abort_rx).await;
+        let put_result = until_complete_or_aborted(put, abort_tx, abort).await;
         let duration = start_time.elapsed();
 
         match put_result {
@@ -502,7 +455,7 @@ where
                     result
                 );
                 metrics::inc_transferred("appe", "client-interrupted");
-                send_reply(&tx, &self.logger, transfer_aborted_reply()).await;
+                ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
             }
             Ok(bytes) => {
                 slog::info!(
@@ -517,14 +470,9 @@ where
 
                 metrics::inc_transferred("appe", "success");
 
-                if let Err(err) = tx
-                    .send(ControlChanMsg::WrittenData {
-                        bytes,
-                        path: path.to_string_lossy().to_string(),
-                    })
-                    .await
-                {
-                    slog::error!(self.logger, "Could not notify control channel of successful APPE: {:?}", err);
+                ControlChanMsg::WrittenData {
+                    bytes,
+                    path: path.to_string_lossy().to_string(),
                 }
             }
             Err(err) => {
@@ -532,25 +480,19 @@ where
 
                 categorize_and_register_error(&self.logger, &err, "appe");
 
-                if let Err(err) = tx.send(ControlChanMsg::StorageError(err)).await {
-                    slog::error!(self.logger, "Could not notify control channel of error with APPE: {:?}", err);
-                }
+                ControlChanMsg::StorageError(err)
             }
-        }
-
-        if abor_received {
-            send_reply(&tx, &self.logger, abor_reply()).await;
         }
     }
 
+    /// Runs LIST or NLST. A listing that could not be sent in full is not answered.
     #[tracing_attributes::instrument]
-    async fn exec_list_variant(self, path: Option<String>, command: ListCommand) {
+    async fn exec_list_variant(self, path: Option<String>, command: ListCommand) -> Option<ControlChanMsg> {
         let path = self.resolve_path(path);
-        let tx = self.control_msg_tx.clone();
         let output = Self::writer(self.socket, self.ftps_mode.clone(), command.as_lower_str()).await;
         let mut output = match output {
             Ok(output) => output,
-            Err(err) => return data_connection_failed(&tx, &self.logger, command.as_str(), err).await,
+            Err(err) => return Some(data_connection_failed(&self.logger, command.as_str(), err)),
         };
 
         let start_time = Instant::now();
@@ -590,9 +532,7 @@ where
                             TransferSpeed(bytes as f64 / duration.as_secs_f64()),
                         );
                         metrics::inc_transferred(command.as_lower_str(), "success");
-                        if let Err(err) = tx.send(ControlChanMsg::DirectorySuccessfullyListed).await {
-                            slog::error!(self.logger, "Could not notify control channel of error with {}: {:?}", command.as_str(), err);
-                        }
+                        Some(ControlChanMsg::DirectorySuccessfullyListed)
                     }
                     Err(e) => {
                         let duration = start_time.elapsed();
@@ -607,6 +547,7 @@ where
 
                         let err = Error::from(e);
                         categorize_and_register_error(&self.logger, &err, command.as_lower_str());
+                        None
                     }
                 }
             }
@@ -624,21 +565,18 @@ where
 
                 categorize_and_register_error(&self.logger, &err, command.as_lower_str());
 
-                if let Err(err) = tx.send(ControlChanMsg::StorageError(err)).await {
-                    slog::error!(self.logger, "Could not notify control channel of error with {}: {:?}", command.as_str(), err);
-                }
+                Some(ControlChanMsg::StorageError(err))
             }
         }
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_mlsd(self, path: Option<String>) {
+    async fn exec_mlsd(self, path: Option<String>) -> ControlChanMsg {
         let path = self.resolve_path(path);
-        let tx = self.control_msg_tx.clone();
         let output = Self::writer(self.socket, self.ftps_mode.clone(), "mlsd").await;
         let mut output = match output {
             Ok(output) => output,
-            Err(err) => return data_connection_failed(&tx, &self.logger, "MLSD", err).await,
+            Err(err) => return data_connection_failed(&self.logger, "MLSD", err),
         };
 
         let start_time = Instant::now();
@@ -694,9 +632,7 @@ where
 
                         metrics::inc_transferred("mlsd", "success");
 
-                        if let Err(err) = tx.send(ControlChanMsg::DirectorySuccessfullyListed).await {
-                            slog::error!(self.logger, "Could not notify control channel of successful MLSD: {:?}", err);
-                        }
+                        ControlChanMsg::DirectorySuccessfullyListed
                     }
                     Err(err) => {
                         slog::warn!(
@@ -705,9 +641,7 @@ where
                             HumanDuration(duration),
                             err
                         );
-                        if let Err(err) = tx.send(ControlChanMsg::WriteFailed).await {
-                            slog::error!(self.logger, "Could not notify control channel of failed MLSD: {:?}", err);
-                        }
+                        ControlChanMsg::WriteFailed
                     }
                 }
             }
@@ -723,9 +657,7 @@ where
 
                 categorize_and_register_error(&self.logger, &err, "mlsd");
 
-                if let Err(err) = tx.send(ControlChanMsg::StorageError(err)).await {
-                    slog::error!(self.logger, "Could not notify control channel of error with MLSD: {:?}", err);
-                }
+                ControlChanMsg::StorageError(err)
             }
         }
     }
@@ -789,7 +721,7 @@ where
     // We introduce a block scope here to keep the lock on the session minimal. We basically copy the needed info
     // out and then unlock.
 
-    let command_executor = {
+    let (command_executor, mut data_cmd_rx) = {
         let mut session = session_arc.lock().await;
 
         match socket.peer_addr() {
@@ -833,17 +765,15 @@ where
         let data_cmd_rx = match session.data_cmd_rx.take() {
             Some(rx) => rx,
             None => {
-                slog::error!(logger, "Data loop command receiver expected to be set up. Aborting data loop.");
+                // Such as one opened after an ABOR, or after the client set up another data connection.
+                slog::warn!(logger, "Closing a data connection that no command waits for");
                 return;
             }
         };
-        let data_abort_rx = match session.data_abort_rx.take() {
-            Some(rx) => rx,
-            None => {
-                slog::error!(logger, "Data loop abort receiver expected to be set up. Aborting data loop.");
-                return;
-            }
-        };
+        // A transfer command that waited for this data connection is now in progress.
+        if let Some(transfer) = session.transfer.as_mut() {
+            transfer.connected = true;
+        }
         let ftps_mode = if session.data_tls { session.ftps_config.clone() } else { FtpsConfig::Off };
         let command_executor = DataCommandExecutor {
             user: session.user.clone(),
@@ -853,18 +783,18 @@ where
             cwd: session.cwd.clone(),
             ftps_mode,
             logger,
-            data_abort_rx: Some(data_abort_rx),
-            data_cmd_rx: Some(data_cmd_rx),
         };
 
-        // The control channel need to know if the data channel is busy so that it doesn't time out
-        // while the session is still in progress.
-        session.data_busy = true;
-
-        command_executor
+        (command_executor, data_cmd_rx)
     };
 
-    tokio::spawn(command_executor.execute(session_arc));
+    tokio::spawn(async move {
+        let queued = wait_for_command(&command_executor.logger, &mut data_cmd_rx).await;
+        // Without a command, dropping the executor closes the data connection.
+        if let Some(queued) = queued {
+            command_executor.execute(queued, session_arc).await;
+        }
+    });
 }
 
 use std::time::Duration;
@@ -994,8 +924,13 @@ impl ListCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::nlst_failure;
+    use super::{nlst_failure, wait_for_command};
+    use crate::server::chancomms::{DataChanCmd, QueuedCommand, transfer_handle};
     use crate::storage::{Error, ErrorKind};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    const PATIENCE: Duration = Duration::from_secs(5);
 
     #[test]
     fn an_nlst_refused_by_the_backend_keeps_the_backends_kind() {
@@ -1011,5 +946,33 @@ mod tests {
         assert_eq!(nlst_failure(failed).kind(), ErrorKind::PermanentDirectoryNotAvailable);
         let worded = std::io::Error::other("the backend is down");
         assert_eq!(nlst_failure(worded).kind(), ErrorKind::PermanentDirectoryNotAvailable);
+    }
+
+    fn queued_retr() -> QueuedCommand {
+        let (_handle, abort) = transfer_handle(1, true);
+        let command = DataChanCmd::Retr {
+            path: "file.txt".to_owned(),
+            start_pos: 0,
+        };
+        QueuedCommand { command, abort }
+    }
+
+    // A data connection whose channel closed, since the client set up another one or sent ABOR, can get no
+    // command any more, so it stops waiting for one rather than holding the data connection open until it
+    // times out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_data_connection_stops_waiting_once_no_command_can_come() {
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let (tx, mut rx) = mpsc::channel(1);
+        drop(tx);
+        let waited = tokio::time::timeout(PATIENCE, wait_for_command(&logger, &mut rx)).await;
+        assert!(matches!(waited, Ok(None)), "still waiting for a command");
+
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(queued_retr()).await.unwrap();
+        drop(tx);
+        let waited = tokio::time::timeout(PATIENCE, wait_for_command(&logger, &mut rx)).await;
+        let command = waited.expect("still waiting for a command").map(|queued| queued.command);
+        assert_eq!(command, Some(queued_retr().command), "a command sent before the channel closed is received");
     }
 }

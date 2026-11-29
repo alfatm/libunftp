@@ -11,13 +11,86 @@ use crate::{
 use std::fmt;
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
-// Commands that can be sent to the data channel / data loop.
-#[derive(PartialEq, Eq, Debug)]
-pub enum DataChanMsg {
-    ExternalCommand(DataChanCmd),
-    Abort,
+/// A transfer command on its way to the data connection, with the transfer's subscription to ABOR.
+#[derive(Debug)]
+pub struct QueuedCommand {
+    pub command: DataChanCmd,
+    pub abort: AbortSubscription,
+}
+
+/// The session's handle on a transfer command, from the moment it is handed to a data connection until
+/// the data channel ends it, right before the transfer's final reply. ABOR reaches the transfer through
+/// it, whatever data connections the client sets up in the meantime.
+#[derive(Debug)]
+pub struct TransferHandle {
+    id: u64,
+    /// False while the data connection the command waits for is not open yet.
+    pub connected: bool,
+    /// The number of ABORs received for the transfer.
+    aborts: watch::Sender<usize>,
+}
+
+/// What a transfer sees of the ABORs sent for it. An upload, a download or a listing can each wait on
+/// [`AbortSubscription::requested`] while it moves data.
+#[derive(Debug)]
+pub struct AbortSubscription {
+    id: u64,
+    aborts: watch::Receiver<usize>,
+}
+
+/// A handle on the transfer `id` and the transfer's subscription to its ABORs.
+pub fn transfer_handle(id: u64, connected: bool) -> (TransferHandle, AbortSubscription) {
+    let (aborts, subscription) = watch::channel(0);
+    (TransferHandle { id, connected, aborts }, AbortSubscription { id, aborts: subscription })
+}
+
+impl TransferHandle {
+    /// The transfer this handle belongs to.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Asks the transfer to abort. Each ABOR is answered once the transfer has sent its final reply.
+    pub fn abort(&self) {
+        self.aborts.send_modify(|aborts| *aborts += 1);
+    }
+
+    /// The number of ABORs received for the transfer.
+    pub fn aborts(&self) -> usize {
+        *self.aborts.borrow()
+    }
+}
+
+impl AbortSubscription {
+    /// The transfer this subscription belongs to.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Completes once an ABOR has been sent for the transfer, at once if one already has. Never
+    /// completes once the session has dropped the transfer's handle, since no ABOR can reach it then.
+    pub async fn requested(&mut self) {
+        let requested = self.aborts.wait_for(|aborts| *aborts > 0).await.is_ok();
+        if !requested {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Sends `replies` to the control channel, in order, after the reply of the command being handled. They
+/// are sent from a task of their own: the control loop reads the channel only once the handler returns.
+pub(crate) fn send_replies_later(tx: Sender<ControlChanMsg>, logger: slog::Logger, replies: Vec<Reply>) {
+    tokio::spawn(async move {
+        for reply in replies {
+            let sent = tx.send(ControlChanMsg::CommandChannelReply(reply)).await;
+            if let Err(err) = sent {
+                slog::warn!(logger, "Could not send a reply to the control channel: {}", err);
+                return;
+            }
+        }
+    });
 }
 
 #[derive(PartialEq, Eq, Debug)]

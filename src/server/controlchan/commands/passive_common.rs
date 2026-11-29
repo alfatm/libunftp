@@ -4,7 +4,7 @@ use crate::{
     auth::UserDetail,
     server::{
         ControlChanErrorKind, ControlChanMsg,
-        chancomms::{DataChanCmd, PortAllocationError, SwitchboardMessage, SwitchboardSender},
+        chancomms::{PortAllocationError, QueuedCommand, SwitchboardMessage, SwitchboardSender, send_replies_later},
         controlchan::{Reply, ReplyCode, error::ControlChanError, handler::CommandContext},
         datachan,
         session::SharedSession,
@@ -59,39 +59,31 @@ pub(crate) fn try_port_range(local_addr: SocketAddr, passive_ports: RangeInclusi
     socket
 }
 
-/// Refuses a new data connection while a transfer is in progress. Setting one up would replace the
-/// channels to the running transfer, so that a later ABOR could no longer reach it. The client can ask
-/// again once the transfer is done, so the reply is the transient 425.
-pub(crate) async fn refuse_during_transfer<S, U>(session: &SharedSession<S, U>) -> Option<Reply>
-where
-    U: UserDetail + 'static,
-    S: StorageBackend<U> + 'static,
-    S::Metadata: Metadata,
-{
-    let session = session.lock().await;
-    if session.transfer_in_progress() {
-        return Some(Reply::new(ReplyCode::CantOpenDataConnection, "A transfer is in progress"));
-    }
-    None
-}
-
 // modifies the session by adding channels that are used to communicate with the data connection
 // processing loop.
+//
+// The new data connection replaces the one set up before it, which the client has given up on: a
+// data connection opened earlier and still waiting for its command ends, as its channel closes, and
+// a transfer command still waiting for the earlier one to be opened is answered with 425 (RFC 959,
+// section 5.4, lists it among the replies that may follow the 150). A transfer in progress is left
+// alone, so that it runs to its end and ABOR still reaches it.
 #[tracing_attributes::instrument]
-pub(crate) async fn setup_inter_loop_comms<S, U>(session: SharedSession<S, U>, control_loop_tx: Sender<ControlChanMsg>)
+pub(crate) async fn setup_inter_loop_comms<S, U>(session: SharedSession<S, U>, control_loop_tx: Sender<ControlChanMsg>, logger: slog::Logger)
 where
     U: UserDetail + 'static,
     S: StorageBackend<U> + 'static,
     S::Metadata: Metadata,
 {
-    let (cmd_tx, cmd_rx): (Sender<DataChanCmd>, Receiver<DataChanCmd>) = channel(1);
-    let (data_abort_tx, data_abort_rx): (Sender<()>, Receiver<()>) = channel(1);
+    let (cmd_tx, cmd_rx): (Sender<QueuedCommand>, Receiver<QueuedCommand>) = channel(1);
 
     let mut session = session.lock().await;
+    let cancelled = session.cancel_queued_transfer();
+    if cancelled {
+        let reply = Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection");
+        send_replies_later(control_loop_tx.clone(), logger, vec![reply]);
+    }
     session.data_cmd_tx = Some(cmd_tx);
     session.data_cmd_rx = Some(cmd_rx);
-    session.data_abort_tx = Some(data_abort_tx);
-    session.data_abort_rx = Some(data_abort_rx);
     session.control_msg_tx = Some(control_loop_tx);
 }
 
@@ -105,10 +97,6 @@ where
     S::Metadata: Metadata,
     T: LegacyReplyProducer<S, U>,
 {
-    let refusal = refuse_during_transfer(&args.session).await;
-    if let Some(reply) = refusal {
-        return Ok(reply);
-    }
     let listener = match args.session.lock().await.binder {
         Some(ref mut binder) => binder.bind(args.local_addr.ip(), args.passive_ports.clone()).await,
         _ => try_port_range(args.local_addr, args.passive_ports.clone()),
@@ -123,7 +111,7 @@ where
 
     let reply = cmd.build_reply(&args, port).await?;
     if reply.is_positive() {
-        setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone()).await;
+        setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone(), args.logger.clone()).await;
         // Open the data connection in a new task and process it.
         // We cannot await this since we first need to let the client know where to connect :-)
         tokio::spawn(async move {
@@ -149,11 +137,7 @@ where
     S: StorageBackend<U> + 'static,
     S::Metadata: Metadata,
 {
-    let refusal = refuse_during_transfer(&args.session).await;
-    if let Some(reply) = refusal {
-        return Ok(reply);
-    }
-    setup_inter_loop_comms(args.session.clone(), args.tx_control_chan).await;
+    setup_inter_loop_comms(args.session.clone(), args.tx_control_chan, args.logger.clone()).await;
 
     let (oneshot_tx, oneshot_rx) = oneshot::channel::<Result<Reply, PortAllocationError>>();
 
