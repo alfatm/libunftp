@@ -50,6 +50,7 @@ use tokio::{
     sync::{
         Mutex,
         mpsc::{Receiver, Sender, channel},
+        oneshot,
     },
     task::JoinHandle,
 };
@@ -319,6 +320,9 @@ where
         // client sent them in. One the client sent before the transfer command, such as a slow SIZE
         // pipelined with a RETR, should be answered before the 150, and is answered after the 226 instead.
         let mut replies_after_transfer: Vec<Reply> = Vec::new();
+        // Told once the replies held in `replies_after_transfer` are written, as `Session::reply_written`
+        // is once the reply it was left for is.
+        let mut told_after_transfer: Vec<oneshot::Sender<()>> = Vec::new();
         // The messages the last command's handler left for the loop in the session, handled one a round
         // before anything else, as a message the handler had sent through the control channel would be.
         let mut handler_msgs: VecDeque<ControlChanMsg> = VecDeque::new();
@@ -400,16 +404,18 @@ where
             // A transfer ends, as far as the session is concerned, as its final reply is written, and the
             // ABORs it received are answered right after that reply (RFC 959, section 4.1.3), so that no
             // command is handled in between.
-            let (incoming, replies_after, transfer_reply) = match incoming {
+            let (incoming, replies_after, told_after, transfer_reply) = match incoming {
                 Some(Ok(Event::InternalMsg(ControlChanMsg::TransferEnded { id, reply }))) => {
                     let ended = shared_session.lock().await.end_transfer(id);
                     let mut replies_after = vec![abor_reply(); ended.unwrap_or(0)];
+                    let mut told_after = Vec::new();
                     if ended.is_some() {
                         replies_after.append(&mut replies_after_transfer);
+                        told_after.append(&mut told_after_transfer);
                     }
-                    (Some(Ok(Event::InternalMsg(*reply))), replies_after, true)
+                    (Some(Ok(Event::InternalMsg(*reply))), replies_after, told_after, true)
                 }
-                incoming => (incoming, Vec::new(), false),
+                incoming => (incoming, Vec::new(), Vec::new(), false),
             };
             match incoming {
                 None => {} // Loop again
@@ -450,19 +456,26 @@ where
                                         ..
                                     }
                                 );
-                            let (replies_first, after_transfer) = {
+                            let (replies_first, told, after_transfer) = {
                                 let mut session = shared_session.lock().await;
                                 let connected_since = waits_for_transfer.is_some() && session.transfer_in_progress_id() == waits_for_transfer;
                                 let after_transfer = connected_since || (late_reply && session.transfer_in_progress());
                                 handler_msgs.extend(session.loop_msgs.drain(..));
-                                (std::mem::take(&mut session.replies_first), after_transfer)
+                                let told = std::mem::take(&mut session.reply_written).into_iter().chain(told_after);
+                                (std::mem::take(&mut session.replies_first), told, after_transfer)
                             };
                             let replies = replies_first.into_iter().chain(std::iter::once(reply)).chain(replies_after);
                             if after_transfer {
                                 replies_after_transfer.extend(replies);
+                                told_after_transfer.extend(told);
                                 Ok(start_tls)
                             } else {
-                                reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await.map(|()| start_tls)
+                                let sent = reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await;
+                                for written in told {
+                                    // A passive port whose wait has ended listens no more.
+                                    let _ = written.send(());
+                                }
+                                sent.map(|()| start_tls)
                             }
                         }
                     };

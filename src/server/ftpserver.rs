@@ -600,8 +600,8 @@ where
         self
     }
 
-    /// Sets how long a passive data port, opened by `PASV` or `EPSV`, waits for the client to connect.
-    /// The default is 15 seconds.
+    /// Sets how long a passive data port, opened by `PASV` or `EPSV`, waits for the client to connect,
+    /// counted from when the reply that names the port is written. The default is 15 seconds.
     ///
     /// Once the wait runs out, a transfer command sent for the port is answered
     /// `425 Can't open data connection`, and one sent after that, with no `PASV` or `EPSV` before it, is

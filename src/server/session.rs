@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
+use tokio::sync::oneshot;
 use unftp_core::auth::UserDetail;
 use unftp_core::storage::{Metadata, StorageBackend};
 
@@ -97,6 +98,11 @@ where
     // does not send them through the control channel: with another task's reply already in the channel's
     // one slot, the send would wait for the loop to receive, and the loop waits for the handler.
     pub(crate) loop_msgs: Vec<ControlChanMsg>,
+    // Told once the reply of the command being handled is written. The control loop takes them with the
+    // handler's reply and tells them as it writes that reply, after the transfer's final reply for a reply
+    // it holds until the transfer ends. One dropped untold, as the control loop ends, tells its waiter that
+    // the reply is out or never will be.
+    pub(crate) reply_written: Vec<oneshot::Sender<()>>,
     // The storage backend call a download or a listing that ABOR aborted left running. The next transfer
     // waits for it, up to a grace, before calling the backend, and the control loop cancels it as it ends.
     pub(crate) aborted_calls: AbortedBackendCalls,
@@ -154,6 +160,7 @@ where
             last_transfer_id: 0,
             replies_first: Vec::new(),
             loop_msgs: Vec::new(),
+            reply_written: Vec::new(),
             aborted_calls: AbortedBackendCalls::default(),
             control_msg_tx: None,
             source,
@@ -228,6 +235,14 @@ where
     /// if any.
     pub fn queued_transfer_id(&self) -> Option<u64> {
         self.transfer.as_ref().filter(|transfer| !transfer.connected).map(TransferHandle::id)
+    }
+
+    /// Completes once the reply of the command being handled is written, or once it never will be, as
+    /// the control loop ends: called from the command's handler, before it returns that reply.
+    pub(crate) fn when_reply_written(&mut self) -> oneshot::Receiver<()> {
+        let (written, when_written) = oneshot::channel();
+        self.reply_written.push(written);
+        when_written
     }
 
     /// Hands `command` to the data connection `tx` sends to and registers it as the session's transfer,

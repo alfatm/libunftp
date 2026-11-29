@@ -12,7 +12,7 @@ use crate::{
     storage::{Metadata, StorageBackend},
 };
 use async_trait::async_trait;
-use std::{fmt::Debug, io, net::SocketAddr, ops::RangeInclusive, sync::Arc};
+use std::{fmt::Debug, io, net::SocketAddr, ops::RangeInclusive, sync::Arc, time::Duration};
 use tokio::net::TcpSocket;
 use tokio::sync::{
     mpsc::{Receiver, Sender, channel},
@@ -92,6 +92,18 @@ where
     session.data_conn_id
 }
 
+/// Waits `timeout` from when the client is told of its passive port: `told` completes once the reply that
+/// names the port is written. The client cannot connect before it has read that reply, which the control
+/// loop holds back until the transfer in progress ends when the PASV or EPSV was read as the transfer's
+/// data connection opened. A wait counted from the command would run out during a long transfer, and the
+/// client find the port closed when it is told of it. A `told` dropped untold, as the control loop ends,
+/// starts the wait at once.
+async fn wait_from_reply(told: oneshot::Receiver<()>, timeout: Duration) {
+    // Told or dropped, the reply is out or never will be.
+    let _ = told.await;
+    tokio::time::sleep(timeout).await;
+}
+
 // For legacy mode we choose a data port here and start listening on it while letting the control
 // channel know (via method return) what the address is that the client should connect to.
 #[tracing_attributes::instrument]
@@ -121,19 +133,23 @@ where
     let reply = cmd.build_reply(&args, port).await?;
     if reply.is_positive() {
         let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone()).await;
+        let told = args.session.lock().await.when_reply_written();
         // Open the data connection in a new task and process it.
         // We cannot await this since we first need to let the client know where to connect :-)
         tokio::spawn(async move {
             // Timeout if the client doesn't connect to the socket in a while, to avoid leaving the socket hanging open permanently.
             // Either way the listener is closed, so a transfer command waiting for it gets its 425.
-            let r = tokio::time::timeout(accept_timeout, listener.accept()).await;
-            match r {
-                Ok(Ok((socket, _socket_addr))) => datachan::spawn_processing(args.logger, args.session, socket, Some(data_conn)).await,
-                Ok(Err(e)) => {
+            let accepted = tokio::select! {
+                accepted = listener.accept() => Some(accepted),
+                () = wait_from_reply(told, accept_timeout) => None,
+            };
+            match accepted {
+                Some(Ok((socket, _socket_addr))) => datachan::spawn_processing(args.logger, args.session, socket, Some(data_conn)).await,
+                Some(Err(e)) => {
                     slog::error!(args.logger, "Error waiting for data connection: {}", e);
                     datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
                 }
-                Err(_) => {
+                None => {
                     let gave_up = datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
                     if gave_up {
                         slog::warn!(args.logger, "Client did not connect to data port in time");
@@ -169,13 +185,16 @@ where
             // only from this reply.
             if reply.is_positive() {
                 let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan).await;
-                let accept_timeout = args.session.lock().await.data_timeouts.passive_accept;
+                let (accept_timeout, told) = {
+                    let mut session = args.session.lock().await;
+                    (session.data_timeouts.passive_accept, session.when_reply_written())
+                };
                 // The switchboard hands the connection over when the client opens it; this only gives
                 // up on it once the wait runs out, as the legacy mode's listener does. It does not keep
                 // the session alive.
                 let (session, logger) = (Arc::downgrade(&args.session), args.logger);
                 tokio::spawn(async move {
-                    tokio::time::sleep(accept_timeout).await;
+                    wait_from_reply(told, accept_timeout).await;
                     let Some(session) = session.upgrade() else {
                         return;
                     };
@@ -189,5 +208,42 @@ where
         }
         Ok(Err(_)) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Could not allocate passive port")),
         Err(_) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Internal error: Channel closed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_from_reply;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+
+    const WAIT: Duration = Duration::from_millis(100);
+
+    // A passive port waits for its client from when the reply that names the port is written, not from the
+    // PASV: here the reply is held back for three times the wait, as one held until a transfer ends is, and
+    // the wait runs its whole length once the reply is out.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_passive_port_waits_for_its_client_from_when_the_client_is_told_of_it() {
+        let (tell, told) = oneshot::channel();
+        let mut wait = std::pin::pin!(wait_from_reply(told, WAIT));
+        let before_told = tokio::time::timeout(WAIT * 3, &mut wait).await;
+        assert!(before_told.is_err(), "the wait ran out before the client was told of the port");
+
+        tell.send(()).unwrap();
+        let told_at = Instant::now();
+        let after_told = tokio::time::timeout(WAIT * 10, &mut wait).await;
+        after_told.expect("the wait did not run out once the client was told of the port");
+        assert!(told_at.elapsed() >= WAIT, "the wait ran out before it had lasted from the reply");
+    }
+
+    // A reply that is never written, as when the session ends, starts the wait at once, so that the port is
+    // not left open for good.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_passive_port_whose_reply_is_never_written_waits_from_then() {
+        let (tell, told) = oneshot::channel::<()>();
+        drop(tell);
+        let waited = tokio::time::timeout(WAIT * 10, wait_from_reply(told, WAIT)).await;
+        waited.expect("the wait never ran out");
     }
 }

@@ -99,6 +99,10 @@
   before it, is answered `425` at once rather than with a `150` that nothing followed.
 - libunftp: In the pooled listener mode, a passive port waits `passive_accept_timeout` for the client too; it
   waited for as long as the session lasted.
+- libunftp: A passive port's wait for the client, `passive_accept_timeout`, runs from when the reply that names the
+  port is written. A `PASV` or `EPSV` read as a transfer's data connection opened is answered after the transfer,
+  and its wait ran from the command: during a transfer longer than the wait, the port closed before the client
+  learned of it, and the client's next transfer got `425`.
 - libunftp: In the pooled listener mode, a passive port range of a single port works, and the last port of a range
   is handed out too. A single port divided by zero, which panicked the listener, and the search for a free port
   never reached the range's last port.
