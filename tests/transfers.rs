@@ -911,7 +911,7 @@ async fn failed_tls_handshake_on_the_data_connection_gets_425() {
 // STOU is not: STOU consumed it.
 #[tokio::test(flavor = "current_thread")]
 async fn stou_after_rest_is_written_from_the_start() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
 
     let addr = client.pasv().await;
@@ -948,6 +948,4 @@ async fn stou_after_rest_is_written_from_the_start() {
         Some(&0),
         "STOU consumes the REST offset, so the STOR after it starts at 0"
     );
-
-    finalize().await;
 }
