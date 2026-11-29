@@ -2,13 +2,13 @@
 
 ### Unreleased
 
-- Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
+- libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's
   text with that byte.
-- Set `SO_OOBINLINE` on control connections and read them until the socket would block, so an `ABOR` sent as
+- libunftp: Set `SO_OOBINLINE` on control connections and read them until the socket would block, so an `ABOR` sent as
   urgent data (Python's `ftplib`, lftp's Synch) keeps all its bytes and is answered.
-- Reject a command line whose text exceeds 8192 bytes with `500` and close the connection, also when its newline
+- libunftp: Reject a command line whose text exceeds 8192 bytes with `500` and close the connection, also when its newline
   arrives in the same read; previously only a buffered line without a newline was rejected.
 - unftp-core: Document what `StorageBackend::put` receives: the meaning of `start_pos` for `STOR`,
   `REST` and `APPE`, that the file ends at the last byte written, the `ConnectionAborted` read error
