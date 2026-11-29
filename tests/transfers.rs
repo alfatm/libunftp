@@ -58,7 +58,7 @@ const UNREADABLE: &str = "unreadable";
 const WATCHED: &str = "watched";
 
 /// Like [`WATCHED`], and the backend holds the transfer until the probe releases it: `put` once it has
-/// read to EOF, `get_into` once it has sent the first half of [`CONTENT`].
+/// read to EOF, `get_into` once it has sent the first half of [`CONTENT`], `list` before it lists anything.
 const HELD: &str = "held";
 
 /// Like [`HELD`], and `get_into` panics once the probe releases it.
@@ -80,10 +80,12 @@ async fn tls_pasv_connect(addr: SocketAddr) -> tokio_rustls::client::TlsStream<T
 /// What a [`probe`] reports of the backend's work on a file.
 #[derive(Debug, PartialEq)]
 enum Seen {
-    /// `put` has read the first bytes.
+    /// `put` has read the first bytes, or `list` was called.
     Started,
     /// `put`'s reader ended: with the number of bytes read at EOF, or with the kind of the read error.
     Ended(std::result::Result<u64, std::io::ErrorKind>),
+    /// `get_into` wrote the rest of a held download once released, or failed to, with the error's kind.
+    Wrote(std::result::Result<(), std::io::ErrorKind>),
     /// A held transfer was polled again, so something woke the data channel while the backend held it.
     PolledWhileHeld,
 }
@@ -195,7 +197,13 @@ impl StorageBackend<DefaultUser> for TestStorage {
         Err(Error::from(ErrorKind::PermanentFileNotAvailable))
     }
 
-    async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, _path: P) -> Result<Vec<Fileinfo<PathBuf, Self::Metadata>>> {
+    async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P) -> Result<Vec<Fileinfo<PathBuf, Self::Metadata>>> {
+        let name = file_name(path.as_ref());
+        if name.starts_with(HELD) {
+            let probe = take_probe(path.as_ref());
+            probe.seen.send(Seen::Started).unwrap();
+            hold(probe.release, &probe.seen).await;
+        }
         Ok(vec![])
     }
 
@@ -216,7 +224,9 @@ impl StorageBackend<DefaultUser> for TestStorage {
         if file_name(path.as_ref()).starts_with(PANICKING) {
             panic!("the test backend panics, as asked");
         }
-        output.write_all(second.as_bytes()).await?;
+        let written = output.write_all(second.as_bytes()).await;
+        probe.seen.send(Seen::Wrote(written.as_ref().map(|_| ()).map_err(|err| err.kind()))).unwrap();
+        written?;
         Ok(CONTENT.len() as u64)
     }
 
@@ -514,14 +524,16 @@ async fn abor_after_the_backend_read_the_whole_upload_keeps_it() {
     assert_eq!(client.reply().await, "226 Closed data channel");
 }
 
-// ABOR during a download is answered after the download's own reply. The STAT, which is answered during a
-// transfer, shows that the control channel has handled the ABOR while the backend still holds the download.
-#[tokio::test(flavor = "current_thread")]
-async fn abor_during_retr_is_answered_after_the_transfer() {
+// RFC 959 section 4.1.3: ABOR aborts a download in progress as it aborts an upload. The data connection is
+// closed and the download gets 426, then the ABOR 226, at once, although the backend holds the download
+// and writes nothing meanwhile. The backend sees the abort as a failed write once it writes again, as it
+// would see a client that hangs up, and can clean up.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_aborts_a_download_in_progress() {
     initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-download.txt");
-    let (_seen, release) = probe(&name);
+    let (mut seen, release) = probe(&name);
 
     let addr = client.pasv().await;
     client.command(&format!("RETR {name}"), "150 Sending data").await;
@@ -530,11 +542,40 @@ async fn abor_during_retr_is_answered_after_the_transfer() {
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
 
     client.send("ABOR").await;
-    client.stat().await;
-    release.send(()).unwrap();
-    read_to_end(data).await;
-    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+    client.command("NOOP", "200 Successfully did nothing").await;
+
+    release.send(()).unwrap();
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
+    assert_eq!(next(&mut seen).await, Seen::Wrote(Err(std::io::ErrorKind::ConnectionAborted)));
+}
+
+// ABOR aborts a listing in progress, LIST, NLST and MLSD alike: 426 for the listing, then 226 for the ABOR,
+// without waiting for a backend that holds the listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_aborts_a_listing_in_progress() {
+    initialize();
+    let mut client = Client::login().await;
+
+    for command in ["LIST", "NLST", "MLSD"] {
+        let name = format!("{HELD}-listing-{command}");
+        let (mut seen, release) = probe(&name);
+
+        let addr = client.pasv().await;
+        client.command(&format!("{command} {name}"), "150 Sending directory list").await;
+        let data = tcp_pasv_connect(addr).await.unwrap();
+        assert_eq!(next(&mut seen).await, Seen::Started, "the backend lists for {command}");
+
+        client.send("ABOR").await;
+        assert_eq!(client.reply().await, "426 Connection closed; transfer aborted", "reply to {command}");
+        assert_eq!(client.reply().await, "226 Closed data channel");
+        assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection of {command}");
+        release.send(()).unwrap();
+        assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
+    }
+    client.command("NOOP", "200 Successfully did nothing").await;
 }
 
 // With no transfer in progress, ABOR gets a single 226: with no data connection, with one the client has
@@ -569,14 +610,15 @@ async fn abor_with_no_transfer_gets_a_single_226() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
-// An ABOR sent while an earlier one still waits for the transfer is answered after the transfer too,
-// not right away.
-#[tokio::test(flavor = "current_thread")]
-async fn second_abor_during_retr_is_answered_after_the_transfer() {
+// A second ABOR sent right behind the one that aborts a download gets a 226 of its own, after the
+// download's 426: counted for the transfer if it is read before the transfer ends, else answered as an
+// ABOR with no transfer in progress.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_abor_during_a_download_gets_its_own_226() {
     initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-download-twice.txt");
-    let (_seen, release) = probe(&name);
+    let (mut seen, release) = probe(&name);
 
     let addr = client.pasv().await;
     client.command(&format!("RETR {name}"), "150 Sending data").await;
@@ -584,15 +626,16 @@ async fn second_abor_during_retr_is_answered_after_the_transfer() {
     let mut first = [0_u8; CONTENT.len() / 2];
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
 
-    client.send("ABOR").await;
-    client.send("ABOR").await;
-    client.stat().await;
-    release.send(()).unwrap();
-    read_to_end(data).await;
-    assert_eq!(client.reply().await, "226 Successfully sent");
+    client.send("ABOR\r\nABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert!(client.reply().await.starts_with("226 "));
     assert!(client.reply().await.starts_with("226 "));
     client.command("NOOP", "200 Successfully did nothing").await;
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+
+    release.send(()).unwrap();
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
+    assert_eq!(next(&mut seen).await, Seen::Wrote(Err(std::io::ErrorKind::ConnectionAborted)));
 }
 
 // An ABOR right behind STOR aborts the upload whether it arrives before the server has taken the data
@@ -857,7 +900,7 @@ async fn a_session_does_not_time_out_while_its_transfer_is_in_progress() {
 
 // A transfer whose data channel panics ends without the reply it would have sent. It is answered with 451
 // "Requested action aborted: local error in processing" (RFC 959, section 5.4, lists it among the replies
-// that may follow the 150), an ABOR sent during it gets its 226 after that, and the session goes on with
+// that may follow the 150), a command sent during it is answered after that, and the session goes on with
 // no transfer in progress, so a later ABOR is answered at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_whose_data_channel_panics_gets_451() {
@@ -871,12 +914,12 @@ async fn a_transfer_whose_data_channel_panics_gets_451() {
     let mut data = tcp_pasv_connect(addr).await.unwrap();
     let mut first = [0_u8; CONTENT.len() / 2];
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
-    client.send("ABOR").await;
     client.stat().await;
+    client.send("NOOP").await;
 
     release.send(()).unwrap();
     assert_eq!(client.reply().await, "451 Requested action aborted: local error in processing");
-    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(client.reply().await, "200 Successfully did nothing");
     assert_eq!(read_to_end(data).await, "", "the data connection is closed");
     client.command("ABOR", "226 Data channel already closed").await;
 }

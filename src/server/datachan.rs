@@ -41,7 +41,7 @@ where
 
 use std::fmt;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 struct MeasuringWriter<W> {
@@ -162,6 +162,139 @@ async fn until_complete_or_aborted<F: Future>(put: F, abort_tx: oneshot::Sender<
     }
 }
 
+/// The data connection a download or a listing writes to.
+type DataWriter = Box<dyn AsyncWrite + Send + Unpin + Sync>;
+
+/// What an [`AbortableWriter`] and its [`DataConnectionCloser`] share.
+struct WriterState {
+    /// The data connection, until ABOR closes it.
+    writer: Option<DataWriter>,
+    /// The task that last found the data connection not ready, so that closing it wakes that task.
+    waker: Option<Waker>,
+}
+
+/// The writer a storage backend writes a download or a listing to, for RETR, LIST, NLST and MLSD.
+///
+/// Once ABOR arrives, the [`DataConnectionCloser`] closes the data connection at once, whether or not
+/// the backend is writing at that moment, and every write, flush or shutdown after that fails with
+/// [`std::io::ErrorKind::ConnectionAborted`]. The backend sees ABOR as it sees a client that hangs up,
+/// and cleans up as it would then.
+struct AbortableWriter {
+    state: Arc<std::sync::Mutex<WriterState>>,
+}
+
+/// Closes the data connection behind an [`AbortableWriter`].
+struct DataConnectionCloser {
+    state: Arc<std::sync::Mutex<WriterState>>,
+}
+
+fn abortable_writer(writer: DataWriter) -> (AbortableWriter, DataConnectionCloser) {
+    let state = Arc::new(std::sync::Mutex::new(WriterState {
+        writer: Some(writer),
+        waker: None,
+    }));
+    let closer = DataConnectionCloser { state: Arc::clone(&state) };
+    (AbortableWriter { state }, closer)
+}
+
+impl AbortableWriter {
+    fn poll_with<T>(
+        &self,
+        cx: &mut Context<'_>,
+        op: impl FnOnce(Pin<&mut DataWriter>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(writer) = state.writer.as_mut() else {
+            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "transfer aborted by ABOR")));
+        };
+        let polled = op(Pin::new(writer), cx);
+        if polled.is_pending() {
+            state.waker = Some(cx.waker().clone());
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for AbortableWriter {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        self.poll_with(cx, |writer, cx| writer.poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_with(cx, |writer, cx| writer.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_with(cx, |writer, cx| writer.poll_shutdown(cx))
+    }
+}
+
+impl DataConnectionCloser {
+    /// Closes the data connection and wakes a write waiting on it, which then fails.
+    fn close(self) {
+        let (writer, waker) = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.writer.take(), state.waker.take())
+        };
+        drop(writer);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Runs `send`, a download or a listing writing to an [`AbortableWriter`], in a task of its own, and
+/// returns its output. If ABOR arrives first, closes the data connection through `closer` and returns
+/// `None` at once: the backend's next write fails, and the backend ends in that task without the
+/// client waiting for it, as a backend may hold on to a download without writing to it.
+async fn until_sent_or_aborted<F>(send: F, closer: DataConnectionCloser, abort: &mut AbortSubscription) -> Option<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut sending = tokio::spawn(send);
+    let joined = tokio::select! {
+        // When the transfer is done and ABOR is waiting too, the transfer keeps its result, and the ABOR
+        // gets only its 226.
+        biased;
+        joined = &mut sending => joined,
+        () = abort.requested() => {
+            closer.close();
+            return None;
+        }
+    };
+    match joined {
+        Ok(sent) => Some(sent),
+        // A panic in the backend is the transfer's panic, which the data channel answers with 451.
+        Err(err) => match err.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(err) => panic!("The transfer's task was cancelled: {err}"),
+        },
+    }
+}
+
+/// The answer to a download or a listing that ABOR aborted.
+fn aborted_by_abor(logger: &slog::Logger, command: &str, path: &std::path::Path, duration: Duration) -> ControlChanMsg {
+    slog::info!(logger, "{} {:?} aborted by the client after {}", command, path, HumanDuration(duration));
+    ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
+}
+
+/// Shuts the data connection down once a download or a listing has been written to it.
+async fn shutdown_output(output: &mut AbortableWriter, logger: &slog::Logger, command: &str) {
+    let shutdown = output.shutdown().await;
+    if let Err(err) = shutdown {
+        match err.kind() {
+            std::io::ErrorKind::BrokenPipe => {
+                slog::debug!(logger, "Output stream was already closed by peer after {}: {:?}", command, err);
+            }
+            std::io::ErrorKind::NotConnected => {
+                slog::debug!(logger, "Output stream was already closed after {}: {:?}", command, err);
+            }
+            _ => slog::warn!(logger, "Could not shutdown output stream after {}: {:?}", command, err),
+        }
+    }
+}
+
 /// The reply to ABOR. It follows the reply to the transfer that ABOR aborted, if any (RFC 959,
 /// section 4.1.3).
 pub(crate) fn abor_reply() -> Reply {
@@ -239,41 +372,40 @@ where
     #[tracing_attributes::instrument]
     async fn execute_command(self, cmd: DataChanCmd, abort: &mut AbortSubscription) -> Option<ControlChanMsg> {
         match cmd {
-            DataChanCmd::Retr { path, start_pos } => Some(self.exec_retr(path, start_pos).await),
+            DataChanCmd::Retr { path, start_pos } => Some(self.exec_retr(path, start_pos, abort).await),
             DataChanCmd::Stor { path, start_pos } => Some(self.exec_stor(path, start_pos, abort).await),
             DataChanCmd::Appe { path } => Some(self.exec_appe(path, abort).await),
-            DataChanCmd::List { path, .. } => self.exec_list_variant(path, ListCommand::List).await,
-            DataChanCmd::Nlst { path } => self.exec_list_variant(path, ListCommand::Nlst).await,
-            DataChanCmd::Mlsd { path } => Some(self.exec_mlsd(path).await),
+            DataChanCmd::List { path, .. } => self.exec_list_variant(path, ListCommand::List, abort).await,
+            DataChanCmd::Nlst { path } => self.exec_list_variant(path, ListCommand::Nlst, abort).await,
+            DataChanCmd::Mlsd { path } => Some(self.exec_mlsd(path, abort).await),
         }
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_retr(self, path: String, start_pos: u64) -> ControlChanMsg {
+    async fn exec_retr(self, path: String, start_pos: u64, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.cwd.join(path);
         let output = Self::writer(self.socket, self.ftps_mode, "retr").await;
-        let mut output = match output {
+        let output = match output {
             Ok(output) => output,
             Err(err) => return data_connection_failed(&self.logger, "RETR", err),
         };
 
         let start_time = Instant::now();
-        let result = self
-            .storage
-            .get_into((*self.user).as_ref().unwrap(), path.clone(), start_pos, &mut output)
-            .await;
-
-        if let Err(err) = output.shutdown().await {
-            match err.kind() {
-                std::io::ErrorKind::BrokenPipe => {
-                    slog::debug!(self.logger, "Output stream was already closed by peer after RETR: {:?}", err);
-                }
-                std::io::ErrorKind::NotConnected => {
-                    slog::debug!(self.logger, "Output stream was already closed after RETR: {:?}", err);
-                }
-                _ => slog::warn!(self.logger, "Could not shutdown output stream after RETR: {:?}", err),
+        let (mut output, closer) = abortable_writer(output);
+        let (storage, user, get_path) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone());
+        let get = async move {
+            let result = storage.get_into((*user).as_ref().unwrap(), get_path, start_pos, &mut output).await;
+            (result, output)
+        };
+        let sent = until_sent_or_aborted(get, closer, abort).await;
+        let Some((result, mut output)) = sent else {
+            // only register transfer errors for a single file transfer once
+            if start_pos == 0 {
+                metrics::inc_transferred("retr", "client-interrupted");
             }
-        }
+            return aborted_by_abor(&self.logger, "RETR", &path, start_time.elapsed());
+        };
+        shutdown_output(&mut output, &self.logger, "RETR").await;
 
         let duration = start_time.elapsed();
         match result {
@@ -479,38 +611,37 @@ where
 
     /// Runs LIST or NLST. A listing that could not be sent in full is not answered.
     #[tracing_attributes::instrument]
-    async fn exec_list_variant(self, path: Option<String>, command: ListCommand) -> Option<ControlChanMsg> {
+    async fn exec_list_variant(self, path: Option<String>, command: ListCommand, abort: &mut AbortSubscription) -> Option<ControlChanMsg> {
         let path = self.resolve_path(path);
         let output = Self::writer(self.socket, self.ftps_mode.clone(), command.as_lower_str()).await;
-        let mut output = match output {
+        let output = match output {
             Ok(output) => output,
             Err(err) => return Some(data_connection_failed(&self.logger, command.as_str(), err)),
         };
 
         let start_time = Instant::now();
-
-        let list_result = match command {
-            ListCommand::List => self.storage.list_fmt((*self.user).as_ref().unwrap(), path.clone()).await,
-            ListCommand::Nlst => self.storage.nlst((*self.user).as_ref().unwrap(), path.clone()).await.map_err(nlst_failure),
+        let (mut output, closer) = abortable_writer(output);
+        let (storage, user, list_path) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone());
+        let list = async move {
+            let listed = match command {
+                ListCommand::List => storage.list_fmt((*user).as_ref().unwrap(), list_path).await,
+                ListCommand::Nlst => storage.nlst((*user).as_ref().unwrap(), list_path).await.map_err(nlst_failure),
+            };
+            let sent = match listed {
+                Ok(mut cursor) => Ok(tokio::io::copy(&mut cursor, &mut output).await),
+                Err(err) => Err(err),
+            };
+            (sent, output)
+        };
+        let listed = until_sent_or_aborted(list, closer, abort).await;
+        let Some((list_result, mut output)) = listed else {
+            metrics::inc_transferred(command.as_lower_str(), "client-interrupted");
+            return Some(aborted_by_abor(&self.logger, command.as_str(), &path, start_time.elapsed()));
         };
 
         match list_result {
-            Ok(cursor) => {
-                slog::debug!(self.logger, "Copying future for {}", command.as_str());
-                let mut input = cursor;
-                let result = tokio::io::copy(&mut input, &mut output).await;
-
-                if let Err(err) = output.shutdown().await {
-                    match err.kind() {
-                        std::io::ErrorKind::BrokenPipe => {
-                            slog::debug!(self.logger, "Output stream was already closed by peer after {}: {:?}", command.as_str(), err);
-                        }
-                        std::io::ErrorKind::NotConnected => {
-                            slog::debug!(self.logger, "Output stream was already closed after {}: {:?}", command.as_str(), err);
-                        }
-                        _ => slog::warn!(self.logger, "Could not shutdown output stream after {}: {:?}", command.as_str(), err),
-                    }
-                }
+            Ok(result) => {
+                shutdown_output(&mut output, &self.logger, command.as_str()).await;
                 let duration = start_time.elapsed();
 
                 match result {
@@ -563,52 +694,54 @@ where
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_mlsd(self, path: Option<String>) -> ControlChanMsg {
+    async fn exec_mlsd(self, path: Option<String>, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.resolve_path(path);
         let output = Self::writer(self.socket, self.ftps_mode.clone(), "mlsd").await;
-        let mut output = match output {
+        let output = match output {
             Ok(output) => output,
             Err(err) => return data_connection_failed(&self.logger, "MLSD", err),
         };
 
         let start_time = Instant::now();
+        let (mut output, closer) = abortable_writer(output);
+        let (storage, user, list_path) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone());
+        let list = async move {
+            let listed = storage.list((*user).as_ref().unwrap(), list_path).await;
+            let sent = match listed {
+                Ok(files) => {
+                    let mut buffer = String::new();
+                    for file_info in files {
+                        let filename = file_info
+                            .path
+                            .as_path()
+                            .components()
+                            .next_back()
+                            .map(|component| component.as_os_str().to_string_lossy())
+                            .unwrap_or("unknown".into());
 
-        let list_result = self.storage.list((*self.user).as_ref().unwrap(), path.clone()).await;
+                        let facts_str = crate::server::controlchan::commands::mlst::format_facts(&file_info.metadata);
+                        let line = format!("{} {}", facts_str, filename);
+                        buffer.push_str(&line);
+                        buffer.push_str("\r\n");
+                    }
+
+                    // Send the formatted data
+                    let mut input = std::io::Cursor::new(buffer.into_bytes());
+                    Ok(tokio::io::copy(&mut input, &mut output).await)
+                }
+                Err(err) => Err(err),
+            };
+            (sent, output)
+        };
+        let listed = until_sent_or_aborted(list, closer, abort).await;
+        let Some((list_result, mut output)) = listed else {
+            metrics::inc_transferred("mlsd", "client-interrupted");
+            return aborted_by_abor(&self.logger, "MLSD", &path, start_time.elapsed());
+        };
 
         match list_result {
-            Ok(files) => {
-                let mut buffer = String::new();
-                for file_info in files {
-                    let filename = file_info
-                        .path
-                        .as_path()
-                        .components()
-                        .next_back()
-                        .map(|component| component.as_os_str().to_string_lossy())
-                        .unwrap_or("unknown".into());
-
-                    let facts_str = crate::server::controlchan::commands::mlst::format_facts(&file_info.metadata);
-                    let line = format!("{} {}", facts_str, filename);
-                    buffer.push_str(&line);
-                    buffer.push_str("\r\n");
-                }
-
-                // Send the formatted data
-                let mut input = std::io::Cursor::new(buffer.into_bytes());
-                let result = tokio::io::copy(&mut input, &mut output).await;
-
-                if let Err(err) = output.shutdown().await {
-                    match err.kind() {
-                        std::io::ErrorKind::BrokenPipe => {
-                            slog::debug!(self.logger, "Output stream was already closed by peer after MLSD: {:?}", err);
-                        }
-                        std::io::ErrorKind::NotConnected => {
-                            slog::debug!(self.logger, "Output stream was already closed after MLSD: {:?}", err);
-                        }
-                        _ => slog::warn!(self.logger, "Could not shutdown output stream after MLSD: {:?}", err),
-                    }
-                }
-
+            Ok(result) => {
+                shutdown_output(&mut output, &self.logger, "MLSD").await;
                 let duration = start_time.elapsed();
 
                 match result {
@@ -914,7 +1047,7 @@ fn categorize_and_register_error(logger: &slog::Logger, err: &Error, command: &'
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum ListCommand {
     List,
     Nlst,

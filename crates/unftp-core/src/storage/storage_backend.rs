@@ -311,6 +311,12 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// Copies the file contents beginning at `start_pos` into `output` and returns the number of
     /// bytes copied. A nonzero offset is used for FTP `REST` only when this backend advertises
     /// [`FEATURE_RESTART`].
+    ///
+    /// When the client aborts the download with `ABOR`, the server closes the data connection and
+    /// answers the client at once, without waiting for this method to return: from then on every
+    /// write to `output` fails with [`std::io::ErrorKind::ConnectionAborted`], as a write fails when
+    /// the client hangs up, and this method's result is not used. A listing aborted so (`LIST`,
+    /// `NLST`, `MLSD`) is not waited for either.
     async fn get_into<'a, P, W: ?Sized>(&self, user: &User, path: P, start_pos: u64, output: &'a mut W) -> Result<u64>
     where
         W: tokio::io::AsyncWrite + Unpin + Sync + Send,
