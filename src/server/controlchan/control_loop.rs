@@ -33,9 +33,18 @@ use crate::{
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use rustls::ServerConnection;
-use std::{collections::HashMap, net::SocketAddr, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    ops::RangeInclusive,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::TcpStream,
     sync::{
         Mutex,
@@ -50,6 +59,51 @@ trait AsyncReadAsyncWriteSendUnpin: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadAsyncWriteSendUnpin for T {}
 
 type ControlChannel = Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec>;
+
+/// The control connection's TCP stream, read until the socket would block.
+///
+/// A client may send ABOR as TCP urgent data. Linux ends a read just before the urgent byte when
+/// it has read bytes in front of it, so a line sent urgent in one piece (Python's ftplib sends
+/// `ABOR\r\n` so) arrives in two reads. Tokio's own read takes a short read for a drained socket
+/// and waits for the next readiness event; when the urgent byte is the last one the client sent,
+/// that event never comes and ABOR is never answered. This stream keeps reading while the socket
+/// has bytes, so a short read costs one more read instead of a stall.
+struct ControlStream(TcpStream);
+
+impl AsyncRead for ControlStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let stream = &self.get_mut().0;
+        let mut read: io::Result<usize> = Err(io::ErrorKind::WouldBlock.into());
+        while matches!(&read, Err(err) if err.kind() == io::ErrorKind::WouldBlock) {
+            ready!(stream.poll_read_ready(cx))?;
+            read = stream.try_read(buf.initialize_unfilled());
+        }
+        buf.advance(read?);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for ControlStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
 
 /// Runs the server side of the TLS handshake on the control connection after the 234 reply to
 /// `AUTH TLS`. Returns the secured connection and the client's certificate chain, if it sent one.
@@ -165,6 +219,16 @@ where
         slog::o!("trace-id" => format!("{}", session.trace_id), "source" => format!("{}", session.control_connection.map(|p| p.source).unwrap_or(session.source))),
     );
 
+    // A client may send ABOR as TCP urgent data: Python's ftplib sends the whole `ABOR\r\n` urgent,
+    // lftp the DM byte of the Telnet Synch before it. Without SO_OOBINLINE the receiving stack takes
+    // the last urgent byte out of the stream (Linux does), which leaves ABOR without its '\n' or a
+    // stray IAC before it. With it, the bytes stay in order in the stream (RFC 6093 asks for this),
+    // where the codec reads the line and drops the Telnet commands.
+    let oob_inline = socket2::SockRef::from(&tcp_stream).set_out_of_band_inline(true);
+    if let Err(err) = oob_inline {
+        slog::warn!(logger, "Could not keep urgent data in the control connection's stream: {}", err);
+    }
+
     let shared_session: SharedSession<Storage, User> = Arc::new(Mutex::new(session));
 
     let event_chain = PrimaryEventHandler {
@@ -219,7 +283,7 @@ where
     };
 
     let codec = FtpCodec::new();
-    let cmd_and_reply_stream: Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec> = codec.framed(Box::new(tcp_stream));
+    let cmd_and_reply_stream: Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec> = codec.framed(Box::new(ControlStream(tcp_stream)));
     let (mut reply_sink, mut command_source) = cmd_and_reply_stream.split();
 
     reply_sink.send(Reply::new(ReplyCode::ServiceReady, config.greeting)).await?;

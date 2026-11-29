@@ -16,8 +16,8 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use unftp_sbe_fs::Filesystem;
 
-const ADDR: &str = "127.0.0.1:2165";
-const FTPS_ADDR: &str = "127.0.0.1:2166";
+// Each test runs its own server on its own port: a server lives on the runtime of the test that
+// started it.
 const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/server.pem");
 const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/server.key");
 const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.pem");
@@ -96,16 +96,16 @@ async fn connect(addr: &str) -> Client<TcpStream> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abor_behind_telnet_interrupt_and_synch_is_answered() {
-    start_server(ADDR, false).await;
-    let mut client = connect(ADDR).await;
+    start_server("127.0.0.1:2165", false).await;
+    let mut client = connect("127.0.0.1:2165").await;
     client.login().await;
     client.abor_after_interrupt_and_synch().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abor_behind_telnet_interrupt_and_synch_is_answered_over_tls() {
-    start_server(FTPS_ADDR, true).await;
-    let mut client = connect(FTPS_ADDR).await;
+    start_server("127.0.0.1:2166", true).await;
+    let mut client = connect("127.0.0.1:2166").await;
     client.command("AUTH TLS", "234 Upgrading to TLS").await;
 
     let mut roots = RootCertStore::empty();
@@ -120,4 +120,44 @@ async fn abor_behind_telnet_interrupt_and_synch_is_answered_over_tls() {
 
     client.login().await;
     client.abor_after_interrupt_and_synch().await;
+}
+
+impl Client<TcpStream> {
+    /// Sends `bytes` as TCP urgent data: the urgent pointer marks their last byte.
+    fn write_urgent(&self, bytes: &[u8]) {
+        let sent = socket2::SockRef::from(self.channel.get_ref()).send_out_of_band(bytes).unwrap();
+        assert_eq!(sent, bytes.len(), "urgent bytes sent");
+    }
+}
+
+// Python's ftplib `abort()` sends the whole `ABOR\r\n` as urgent data. Without SO_OOBINLINE on the
+// server's socket, the '\n' the urgent pointer marks is taken out of the stream and ABOR is never
+// answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_sent_as_urgent_data_is_answered() {
+    start_server("127.0.0.1:2167", false).await;
+    let mut client = connect("127.0.0.1:2167").await;
+    client.login().await;
+
+    client.write_urgent(b"ABOR\r\n");
+    let reply = client.reply().await;
+    assert!(reply.starts_with("226 "), "reply to an urgent ABOR: {reply:?}");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// lftp sends IAC IP IAC in band, the Synch's DM byte as urgent data, then ABOR. Without SO_OOBINLINE
+// the DM is taken out of the stream and the IAC before it eats the A of ABOR.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_behind_an_urgent_telnet_synch_is_answered() {
+    start_server("127.0.0.1:2168", false).await;
+    let mut client = connect("127.0.0.1:2168").await;
+    client.login().await;
+
+    let (in_band, urgent) = INTERRUPT_AND_SYNCH.split_at(3);
+    client.write(in_band).await;
+    client.write_urgent(urgent);
+    client.write(b"ABOR\r\n").await;
+    let reply = client.reply().await;
+    assert!(reply.starts_with("226 "), "reply to ABOR behind an urgent Synch: {reply:?}");
+    client.command("NOOP", "200 Successfully did nothing").await;
 }

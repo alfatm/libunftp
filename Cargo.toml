@@ -92,6 +92,7 @@ rustls = { version = "0.23.46", default-features = false }
 rustls-webpki.workspace = true
 slog = { version = "2.8.2", features = ["max_level_trace", "release_max_level_info"] }
 slog-stdlog = "4.1.1"
+socket2 = "0.6.5"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "net", "process", "sync", "io-util", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
