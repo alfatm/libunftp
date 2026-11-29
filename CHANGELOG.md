@@ -100,6 +100,15 @@
   connection after `AUTH TLS` may take (15 seconds). A client that does not end it in time has its control
   connection closed; one that sent `AUTH TLS` and then nothing kept its session open for good, as the idle session
   timeout does not run during the handshake.
+- libunftp: Add `ServerBuilder::data_stall_timeout`, how long a transfer may go on with no byte moving on its data
+  connection, in either direction (5 minutes, vsftpd's `data_connection_timeout`). A `RETR`, `STOR`, `APPE`, `STOU`,
+  `LIST`, `NLST` or `MLSD` that stalls so, under TLS too, is answered `426 Data connection stalled; transfer
+  aborted` and its data connection closed, whatever the storage backend makes of it. A download whose client
+  stopped reading, or an upload whose client sent nothing, held the transfer, and the session, open for good,
+  since a transfer in progress holds off the idle session timeout. The time the backend takes without moving a
+  byte, such as to build a listing, counts as a stall.
+- unftp-core: Document that a stalled transfer's reads in `StorageBackend::put`, and writes in `get_into`, fail
+  with `TimedOut`, and that the server answers it with `426` whatever the backend returns.
 
 ### libunftp 0.25.1
 

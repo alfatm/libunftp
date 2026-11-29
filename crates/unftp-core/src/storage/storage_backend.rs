@@ -250,7 +250,8 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// When the client aborts a `LIST`, `NLST` or `MLSD` with `ABOR`, the server answers it at once and
     /// does not use this method's result; before the session's next transfer, its call is awaited until
     /// 5 seconds after the `ABOR`, then cancelled (its future dropped); the session's control connection
-    /// closing cancels it too.
+    /// closing cancels it too. A listing that moves no byte on its data connection for the server's data
+    /// stall timeout, the time this method takes included, ends the same way, answered `426`.
     async fn list<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P) -> Result<Vec<Fileinfo<std::path::PathBuf, Self::Metadata>>>
     where
         <Self as StorageBackend<User>>::Metadata: Metadata;
@@ -325,7 +326,9 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// the client hangs up, and this method's result is not used. Before the session's next transfer,
     /// the call is awaited until 5 seconds after the `ABOR`, so that a backend ending on that failed
     /// write can clean up, then cancelled (its future dropped); the session's control connection
-    /// closing cancels it too.
+    /// closing cancels it too. A download that moves no byte on its data connection for the server's
+    /// data stall timeout, as when the client stops reading, ends the same way, answered `426`, except
+    /// that the writes fail with [`std::io::ErrorKind::TimedOut`].
     async fn get_into<'a, P, W: ?Sized>(&self, user: &User, path: P, start_pos: u64, output: &'a mut W) -> Result<u64>
     where
         W: tokio::io::AsyncWrite + Unpin + Sync + Send,
@@ -370,9 +373,15 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// received then. After `ABOR` every later read fails the same way, and the server answers the
     /// upload with `426` whatever `put` returns. `ABOR` reaches the upload only through `input`,
     /// so one that arrives after `input` has reached EOF finds the upload finished, and the server
-    /// answers it by what `put` returns. A read that fails otherwise, as when the connection is
-    /// reset, carries the data connection's error; return an error then, and the server answers
-    /// with its kind's reply.
+    /// answers it by what `put` returns.
+    ///
+    /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte arrived on the
+    /// data connection for the server's data stall timeout, and the server has closed it. Discard
+    /// what was received, as after `ABOR`: every later read fails the same way, and the server
+    /// answers the upload with `426` whatever `put` returns.
+    ///
+    /// A read that fails otherwise, as when the connection is reset, carries the data connection's
+    /// error; return an error then, and the server answers with its kind's reply.
     async fn put<P: AsRef<Path> + Send + Debug, R: tokio::io::AsyncRead + Send + Sync + Unpin + 'static>(
         &self,
         user: &User,

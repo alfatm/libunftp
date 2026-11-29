@@ -670,6 +670,34 @@ where
         self
     }
 
+    /// Sets how long a transfer (`RETR`, `STOR`, `APPE`, `STOU`, `LIST`, `NLST` or `MLSD`) may go on with
+    /// no byte moving on its data connection, in either direction. The default is 5 minutes, vsftpd's
+    /// `data_connection_timeout` and about as long as lftp and rclone wait on a silent data connection.
+    ///
+    /// The clock starts once the data connection is open, after its TLS handshake under `PROT P`, and
+    /// restarts with each byte the storage backend sends or receives; the time the backend takes without
+    /// moving any, such as to build a listing, counts too. A transfer that stalls is answered
+    /// `426 Data connection stalled; transfer aborted` and its data connection closed, whatever the backend
+    /// makes of it: its reads, or its writes, fail with [`std::io::ErrorKind::TimedOut`] from then on. A
+    /// transfer in progress holds off the [idle session timeout](Self::idle_session_timeout), so without
+    /// this bound a client that stopped reading a download kept its session open for good.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use libunftp::ServerBuilder;
+    /// use std::time::Duration;
+    /// use unftp_sbe_fs::Filesystem;
+    ///
+    /// let server = ServerBuilder::new(Box::new(|| Filesystem::new("/tmp").unwrap()))
+    ///     .data_stall_timeout(Duration::from_secs(60))
+    ///     .build();
+    /// ```
+    pub fn data_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.data_timeouts.stall = timeout;
+        self
+    }
+
     /// Sets the structured logger ([slog](https://crates.io/crates/slog)::Logger) to use
     pub fn logger<L: Into<Option<slog::Logger>>>(mut self, logger: L) -> Self {
         self.logger = logger.into().unwrap_or_else(|| slog::Logger::root(slog_stdlog::StdLog {}.fuse(), slog::o!()));

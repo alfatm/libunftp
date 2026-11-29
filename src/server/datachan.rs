@@ -9,8 +9,9 @@ use crate::{
 };
 
 use crate::server::chancomms::{AbortSubscription, DataChanCmd, QueuedCommand};
-use crate::server::ftpserver::options::{DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT, DEFAULT_PASSIVE_ACCEPT_TIMEOUT};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::server::ftpserver::options::{DEFAULT_DATA_STALL_TIMEOUT, DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT, DEFAULT_PASSIVE_ACCEPT_TIMEOUT};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -24,13 +25,16 @@ use crate::metrics;
 // TODO: Use configured timeout
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// How long opening a data connection may take, as the server is configured.
+/// How long opening a data connection may take, and how long its transfer may stall, as the server is
+/// configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DataTimeouts {
     /// How long a passive data port waits for the client to connect.
     pub passive_accept: Duration,
     /// How long the TLS handshake on a data connection secured with `PROT P` may take.
     pub tls_handshake: Duration,
+    /// How long a transfer may go on with no byte moving on its data connection, in either direction.
+    pub stall: Duration,
 }
 
 impl Default for DataTimeouts {
@@ -38,6 +42,7 @@ impl Default for DataTimeouts {
         DataTimeouts {
             passive_accept: DEFAULT_PASSIVE_ACCEPT_TIMEOUT,
             tls_handshake: DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT,
+            stall: DEFAULT_DATA_STALL_TIMEOUT,
         }
     }
 }
@@ -56,6 +61,7 @@ where
     pub cwd: PathBuf,
     pub ftps_mode: FtpsConfig,
     pub tls_handshake_timeout: Duration,
+    pub stall_timeout: Duration,
     pub logger: slog::Logger,
     pub aborted_calls: AbortedBackendCalls,
 }
@@ -122,24 +128,113 @@ impl<R> MeasuringReader<R> {
     }
 }
 
+/// Why a transfer was cut short while its storage backend call ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// The client sent ABOR.
+    Abor,
+    /// No byte moved on the data connection for the data stall timeout.
+    Stalled,
+}
+
+impl Cut {
+    /// The error every read or write of the backend fails with once the transfer is cut short.
+    fn io_error(self) -> std::io::Error {
+        match self {
+            Cut::Abor => std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "transfer aborted by ABOR"),
+            Cut::Stalled => std::io::Error::new(std::io::ErrorKind::TimedOut, "no data moved on the data connection for the data stall timeout"),
+        }
+    }
+
+    /// The transfer outcome the metrics count a transfer cut short as.
+    fn metric(self) -> &'static str {
+        match self {
+            Cut::Abor => "client-interrupted",
+            Cut::Stalled => "network-error",
+        }
+    }
+}
+
+/// Watches a data connection for a stall: no byte moved on it, in either direction, for `timeout`. The
+/// reader or writer the storage backend uses records each byte that moves; the time the backend itself
+/// takes, such as to build a listing before it sends any of it, counts as a stall too.
+#[derive(Clone)]
+struct StallWatch(Arc<StallState>);
+
+struct StallState {
+    start: tokio::time::Instant,
+    /// When a byte last moved, in milliseconds since `start`.
+    moved: AtomicU64,
+    timeout: Duration,
+}
+
+impl StallWatch {
+    /// A watch that counts from now, as if a byte moved this moment.
+    fn new(timeout: Duration) -> StallWatch {
+        StallWatch(Arc::new(StallState {
+            start: tokio::time::Instant::now(),
+            moved: AtomicU64::new(0),
+            timeout,
+        }))
+    }
+
+    fn timeout(&self) -> Duration {
+        self.0.timeout
+    }
+
+    /// Records that a byte moved now.
+    fn moved(&self) {
+        let elapsed = u64::try_from(self.0.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.0.moved.fetch_max(elapsed, Ordering::Relaxed);
+    }
+
+    /// When the data connection stalls if no byte moves before then; `None` if never, a timeout beyond
+    /// what the clock counts.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        let moved = self.0.start.checked_add(Duration::from_millis(self.0.moved.load(Ordering::Relaxed)));
+        moved.and_then(|moved| moved.checked_add(self.0.timeout))
+    }
+
+    /// Returns once no byte has moved for the timeout.
+    async fn stalled(&self) {
+        let mut deadline = self.deadline();
+        while let Some(at) = deadline.filter(|at| *at > tokio::time::Instant::now()) {
+            tokio::time::sleep_until(at).await;
+            deadline = self.deadline();
+        }
+        if deadline.is_none() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// A data connection the storage backend reads from or writes to, until the transfer is cut short.
+enum CutShort<T> {
+    Open(T),
+    /// Dropping the connection closed it.
+    Closed(Cut),
+}
+
 /// The reader a storage backend consumes for STOR and APPE.
 ///
-/// Once ABOR arrives, the next read closes the data connection and fails with
-/// [`std::io::ErrorKind::ConnectionAborted`], as does every read after it, rather than reaching EOF, so
-/// that a backend can tell an aborted upload from a finished one. `aborted` tells if a read failed that
-/// way.
+/// Once the transfer is cut short, the next read closes the data connection and fails, as does every read
+/// after it, rather than reaching EOF, so that a backend can tell an unfinished upload from a finished one:
+/// with [`std::io::ErrorKind::ConnectionAborted`] after ABOR, with [`std::io::ErrorKind::TimedOut`] after
+/// a stall. `cut` tells if a read failed that way, and why. Each read that returns bytes tells `stall`.
 struct AbortableReader<R> {
-    reader: Option<R>,
-    abort_rx: Option<oneshot::Receiver<()>>,
-    aborted: Arc<AtomicBool>,
+    reader: CutShort<R>,
+    cut_rx: Option<oneshot::Receiver<Cut>>,
+    cut: Arc<OnceLock<Cut>>,
+    stall: StallWatch,
 }
 
 impl<R> AbortableReader<R> {
-    fn new(reader: R, abort_rx: oneshot::Receiver<()>, aborted: Arc<AtomicBool>) -> AbortableReader<R> {
+    fn new(reader: R, cut_rx: oneshot::Receiver<Cut>, cut: Arc<OnceLock<Cut>>, stall: StallWatch) -> AbortableReader<R> {
         Self {
-            reader: Some(reader),
-            abort_rx: Some(abort_rx),
-            aborted,
+            reader: CutShort::Open(reader),
+            cut_rx: Some(cut_rx),
+            cut,
+            stall,
         }
     }
 }
@@ -147,40 +242,49 @@ impl<R> AbortableReader<R> {
 impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if let Some(abort_rx) = this.abort_rx.as_mut() {
-            let abort = Pin::new(abort_rx).poll(cx);
-            if let Poll::Ready(received) = abort {
-                this.abort_rx = None;
-                if received.is_ok() {
+        if let Some(cut_rx) = this.cut_rx.as_mut() {
+            let cut = Pin::new(cut_rx).poll(cx);
+            if let Poll::Ready(received) = cut {
+                this.cut_rx = None;
+                if let Ok(cut) = received {
                     // Dropping the reader closes the data connection.
-                    this.reader = None;
+                    this.reader = CutShort::Closed(cut);
                 }
             }
         }
-        match this.reader.as_mut() {
-            Some(reader) => Pin::new(reader).poll_read(cx, buf),
-            None => {
-                this.aborted.store(true, Ordering::Relaxed);
-                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "transfer aborted by ABOR")))
+        match &mut this.reader {
+            CutShort::Open(reader) => {
+                let before = buf.filled().len();
+                let polled = Pin::new(reader).poll_read(cx, buf);
+                if buf.filled().len() > before {
+                    this.stall.moved();
+                }
+                polled
+            }
+            CutShort::Closed(cut) => {
+                // Only the first read failing so sets it; every later one fails for the same cut.
+                let _ = this.cut.set(*cut);
+                Poll::Ready(Err(cut.io_error()))
             }
         }
     }
 }
 
-/// Waits for `put`, an upload reading from an [`AbortableReader`]. If ABOR arrives first, tells the
-/// reader through `abort_tx` and still waits for the backend to return.
-async fn until_complete_or_aborted<F: Future>(put: F, abort_tx: oneshot::Sender<()>, abort: &mut AbortSubscription) -> F::Output {
+/// Waits for `put`, an upload reading from an [`AbortableReader`]. If ABOR arrives or the data connection
+/// stalls first, tells the reader why through `cut_tx` and still waits for the backend to return.
+async fn until_complete_or_cut<F: Future>(put: F, cut_tx: oneshot::Sender<Cut>, abort: &mut AbortSubscription, stall: &StallWatch) -> F::Output {
     let mut put = std::pin::pin!(put);
-    tokio::select! {
+    let cut = tokio::select! {
         // When the upload is done and ABOR is waiting too, the upload keeps its result, and the ABOR gets
         // only its 226.
         biased;
-        result = &mut put => result,
-        () = abort.requested() => {
-            let _ = abort_tx.send(());
-            put.await
-        }
-    }
+        result = &mut put => return result,
+        () = abort.requested() => Cut::Abor,
+        () = stall.stalled() => Cut::Stalled,
+    };
+    // The reader is gone only once `put` has returned, which it has not.
+    let _ = cut_tx.send(cut);
+    put.await
 }
 
 /// The data connection a download or a listing writes to.
@@ -188,20 +292,22 @@ type DataWriter = Box<dyn AsyncWrite + Send + Unpin + Sync>;
 
 /// What an [`AbortableWriter`] and its [`DataConnectionCloser`] share.
 struct WriterState {
-    /// The data connection, until ABOR closes it.
-    writer: Option<DataWriter>,
+    /// The data connection, until the transfer is cut short.
+    writer: CutShort<DataWriter>,
     /// The task that last found the data connection not ready, so that closing it wakes that task.
     waker: Option<Waker>,
 }
 
 /// The writer a storage backend writes a download or a listing to, for RETR, LIST, NLST and MLSD.
 ///
-/// Once ABOR arrives, the [`DataConnectionCloser`] closes the data connection at once, whether or not
-/// the backend is writing at that moment, and every write, flush or shutdown after that fails with
-/// [`std::io::ErrorKind::ConnectionAborted`]. The backend sees ABOR as it sees a client that hangs up,
-/// and cleans up as it would then.
+/// Once the transfer is cut short, the [`DataConnectionCloser`] closes the data connection at once,
+/// whether or not the backend is writing at that moment, and every write, flush or shutdown after that
+/// fails: with [`std::io::ErrorKind::ConnectionAborted`] after ABOR, with
+/// [`std::io::ErrorKind::TimedOut`] after a stall. The backend sees ABOR as it sees a client that hangs
+/// up, and cleans up as it would then. Each write that takes bytes tells `stall`.
 struct AbortableWriter {
     state: Arc<std::sync::Mutex<WriterState>>,
+    stall: StallWatch,
 }
 
 /// Closes the data connection behind an [`AbortableWriter`].
@@ -209,13 +315,13 @@ struct DataConnectionCloser {
     state: Arc<std::sync::Mutex<WriterState>>,
 }
 
-fn abortable_writer(writer: DataWriter) -> (AbortableWriter, DataConnectionCloser) {
+fn abortable_writer(writer: DataWriter, stall: StallWatch) -> (AbortableWriter, DataConnectionCloser) {
     let state = Arc::new(std::sync::Mutex::new(WriterState {
-        writer: Some(writer),
+        writer: CutShort::Open(writer),
         waker: None,
     }));
     let closer = DataConnectionCloser { state: Arc::clone(&state) };
-    (AbortableWriter { state }, closer)
+    (AbortableWriter { state, stall }, closer)
 }
 
 impl AbortableWriter {
@@ -225,8 +331,9 @@ impl AbortableWriter {
         op: impl FnOnce(Pin<&mut DataWriter>, &mut Context<'_>) -> Poll<std::io::Result<T>>,
     ) -> Poll<std::io::Result<T>> {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(writer) = state.writer.as_mut() else {
-            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "transfer aborted by ABOR")));
+        let writer = match &mut state.writer {
+            CutShort::Open(writer) => writer,
+            CutShort::Closed(cut) => return Poll::Ready(Err(cut.io_error())),
         };
         let polled = op(Pin::new(writer), cx);
         if polled.is_pending() {
@@ -238,7 +345,11 @@ impl AbortableWriter {
 
 impl AsyncWrite for AbortableWriter {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        self.poll_with(cx, |writer, cx| writer.poll_write(cx, buf))
+        let polled = self.poll_with(cx, |writer, cx| writer.poll_write(cx, buf));
+        if matches!(polled, Poll::Ready(Ok(written)) if written > 0) {
+            self.stall.moved();
+        }
+        polled
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -251,11 +362,11 @@ impl AsyncWrite for AbortableWriter {
 }
 
 impl DataConnectionCloser {
-    /// Closes the data connection and wakes a write waiting on it, which then fails.
-    fn close(self) {
+    /// Closes the data connection and wakes a write waiting on it, which then fails for `cut`.
+    fn close(self, cut: Cut) {
         let (writer, waker) = {
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (state.writer.take(), state.waker.take())
+            (std::mem::replace(&mut state.writer, CutShort::Closed(cut)), state.waker.take())
         };
         drop(writer);
         if let Some(waker) = waker {
@@ -382,55 +493,90 @@ impl Drop for CancelAbortedCallOnExit {
 }
 
 /// Runs `send`, a download or a listing writing to an [`AbortableWriter`], in a task of its own, and
-/// returns its output. If ABOR arrives first, closes the data connection through `closer` and returns
-/// `None` at once: the backend's next write fails, and the backend ends in that task without the
-/// client waiting for it, as a backend may hold on to a download without writing to it. The task is
-/// kept in `aborted_calls`, so that the next transfer waits for it, or cancels it, before calling the
-/// backend. An ABOR that arrived before, such as one that came as the data connection's TLS handshake
-/// ended, closes the data connection and returns `None` without starting `send`.
-async fn until_sent_or_aborted<F>(
+/// returns its output. If ABOR arrives or the data connection stalls first, closes the data connection
+/// through `closer` and returns why at once: the backend's next write fails, and the backend ends in
+/// that task without the client waiting for it, as a backend may hold on to a download without writing
+/// to it. The task is kept in `aborted_calls`, so that the next transfer waits for it, or cancels it,
+/// before calling the backend. An ABOR that arrived before, such as one that came as the data
+/// connection's TLS handshake ended, closes the data connection without starting `send`.
+async fn until_sent_or_cut<F>(
     send: F,
     closer: DataConnectionCloser,
     abort: &mut AbortSubscription,
+    stall: &StallWatch,
     aborted_calls: &AbortedBackendCalls,
-) -> Option<F::Output>
+) -> Result<F::Output, Cut>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
     if abort.is_requested() {
-        closer.close();
-        return None;
+        closer.close(Cut::Abor);
+        return Err(Cut::Abor);
     }
     let mut sending = tokio::spawn(tracing::Instrument::in_current_span(send));
-    let joined = tokio::select! {
+    let cut = tokio::select! {
         // When the transfer is done and ABOR is waiting too, the transfer keeps its result, and the ABOR
         // gets only its 226.
         biased;
-        joined = &mut sending => joined,
-        () = abort.requested() => {
-            closer.close();
-            aborted_calls.keep(AbortedBackendCall::new(sending));
-            return None;
-        }
-    };
-    match joined {
-        Ok(sent) => Some(sent),
-        // A panic in the backend is the transfer's panic, which the data channel answers with 451.
-        Err(err) => match err.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            // Only the runtime cancels the task while it is awaited here, as it shuts down: its handle
-            // reaches `aborted_calls`, which cancels it, only once ABOR has detached it. The data
-            // channel's own task then ends with the rest of the runtime.
-            Err(err) => panic!("The transfer's task was cancelled: {err}"),
+        joined = &mut sending => return match joined {
+            Ok(sent) => Ok(sent),
+            // A panic in the backend is the transfer's panic, which the data channel answers with 451.
+            Err(err) => match err.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // Only the runtime cancels the task while it is awaited here, as it shuts down: its
+                // handle reaches `aborted_calls`, which cancels it, only once the transfer was cut short.
+                // The data channel's own task then ends with the rest of the runtime.
+                Err(err) => panic!("The transfer's task was cancelled: {err}"),
+            },
         },
-    }
+        () = abort.requested() => Cut::Abor,
+        () = stall.stalled() => Cut::Stalled,
+    };
+    closer.close(cut);
+    aborted_calls.keep(AbortedBackendCall::new(sending));
+    Err(cut)
 }
 
-/// The answer to a download or a listing that ABOR aborted.
-fn aborted_by_abor(logger: &slog::Logger, command: &str, path: &std::path::Path, duration: Duration) -> ControlChanMsg {
-    slog::info!(logger, "{} {:?} aborted by the client after {}", command, path, HumanDuration(duration));
-    ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
+/// The answer to a transfer cut short while its backend call ran, `returned` what an upload's backend
+/// call returned.
+fn cut_short(
+    logger: &slog::Logger,
+    cut: Cut,
+    command: &str,
+    path: &std::path::Path,
+    duration: Duration,
+    stall: &StallWatch,
+    returned: Option<&dyn fmt::Debug>,
+) -> ControlChanMsg {
+    let returned = returned
+        .map(|returned| format!("; the storage backend returned {returned:?}"))
+        .unwrap_or_default();
+    match cut {
+        Cut::Abor => {
+            slog::info!(
+                logger,
+                "{} {:?} aborted by the client after {}{}",
+                command,
+                path,
+                HumanDuration(duration),
+                returned
+            );
+            ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
+        }
+        Cut::Stalled => {
+            slog::warn!(
+                logger,
+                "{} {:?} aborted after {}: no data moved on the data connection for {}{}",
+                command,
+                path,
+                HumanDuration(duration),
+                HumanDuration(stall.timeout()),
+                returned
+            );
+            ControlChanMsg::CommandChannelReply(stalled_reply())
+        }
+    }
 }
 
 /// Shuts the data connection down once a download or a listing has been written to it.
@@ -447,6 +593,14 @@ async fn shutdown_output(output: &mut AbortableWriter, logger: &slog::Logger, co
             std::io::ErrorKind::ConnectionAborted => {
                 slog::debug!(logger, "Output stream was closed by ABOR during the shutdown after {}: {:?}", command, err);
             }
+            std::io::ErrorKind::TimedOut => {
+                slog::debug!(
+                    logger,
+                    "Output stream was closed as it stalled during the shutdown after {}: {:?}",
+                    command,
+                    err
+                );
+            }
             _ => slog::warn!(logger, "Could not shutdown output stream after {}: {:?}", command, err),
         }
     }
@@ -461,6 +615,12 @@ pub(crate) fn abor_reply() -> Reply {
 /// The reply to a transfer that ABOR aborted (RFC 959, section 4.1.3).
 pub(crate) fn transfer_aborted_reply() -> Reply {
     Reply::new(ReplyCode::ConnectionClosed, "Connection closed; transfer aborted")
+}
+
+/// The reply to a transfer whose data connection stalled: RFC 959 section 5.4 lists 426 among the replies
+/// that may follow the 150 of a transfer command.
+fn stalled_reply() -> Reply {
+    Reply::new(ReplyCode::ConnectionClosed, "Data connection stalled; transfer aborted")
 }
 
 /// The error an NLST whose listing failed is answered with. A storage error the backend refused
@@ -600,21 +760,26 @@ where
         };
 
         let start_time = Instant::now();
-        let (mut output, closer) = abortable_writer(output);
+        let stall = StallWatch::new(self.stall_timeout);
+        let (mut output, closer) = abortable_writer(output, stall.clone());
         let (storage, user, get_path, logger) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone(), self.logger.clone());
-        // The shutdown runs under ABOR too: a TLS close_notify can wait on a client that reads no more.
+        // The shutdown runs under ABOR and the stall watch too: a TLS close_notify can wait on a client
+        // that reads no more.
         let get = async move {
             let result = storage.get_into((*user).as_ref().unwrap(), get_path, start_pos, &mut output).await;
             shutdown_output(&mut output, &logger, "RETR").await;
             result
         };
-        let sent = until_sent_or_aborted(get, closer, abort, &self.aborted_calls).await;
-        let Some(result) = sent else {
-            // only register transfer errors for a single file transfer once
-            if start_pos == 0 {
-                metrics::inc_transferred("retr", "client-interrupted");
+        let sent = until_sent_or_cut(get, closer, abort, &stall, &self.aborted_calls).await;
+        let result = match sent {
+            Ok(result) => result,
+            Err(cut) => {
+                // only register transfer errors for a single file transfer once
+                if start_pos == 0 {
+                    metrics::inc_transferred("retr", cut.metric());
+                }
+                return cut_short(&self.logger, cut, "RETR", &path, start_time.elapsed(), &stall, None);
             }
-            return aborted_by_abor(&self.logger, "RETR", &path, start_time.elapsed());
         };
 
         let duration = start_time.elapsed();
@@ -697,30 +862,25 @@ where
             Err(err) => return data_connection_failed(&self.logger, "STOR", err),
         };
         let start_time = Instant::now();
-        let (abort_tx, abort_rx) = oneshot::channel();
-        let aborted = Arc::new(AtomicBool::new(false));
-        let input = AbortableReader::new(input, abort_rx, Arc::clone(&aborted));
+        let stall = StallWatch::new(self.stall_timeout);
+        let (cut_tx, cut_rx) = oneshot::channel();
+        let cut = Arc::new(OnceLock::new());
+        let input = AbortableReader::new(input, cut_rx, Arc::clone(&cut), stall.clone());
         let put = self.storage.put((*self.user).as_ref().unwrap(), input, path.clone(), start_pos);
-        let put_result = until_complete_or_aborted(put, abort_tx, abort).await;
+        let put_result = until_complete_or_cut(put, cut_tx, abort, &stall).await;
         let duration = start_time.elapsed();
 
-        match put_result {
-            // The backend's reader failed on ABOR, so the upload ended abnormally, whatever the backend made of it.
-            result if aborted.load(Ordering::Relaxed) => {
-                slog::info!(
-                    self.logger,
-                    "STOR {:?} aborted by the client after {}; the storage backend returned {:?}",
-                    &path,
-                    HumanDuration(duration),
-                    result
-                );
+        match (cut.get().copied(), put_result) {
+            // The backend's reader failed on ABOR or a stall, so the upload ended abnormally, whatever the
+            // backend made of it.
+            (Some(cut), result) => {
                 // only register transfer errors for a single file transfer once
                 if start_pos == 0 {
-                    metrics::inc_transferred("stor", "client-interrupted");
+                    metrics::inc_transferred("stor", cut.metric());
                 }
-                ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
+                cut_short(&self.logger, cut, "STOR", &path, duration, &stall, Some(&result))
             }
-            Ok(bytes) => {
+            (None, Ok(bytes)) => {
                 slog::info!(
                     self.logger,
                     "Successful STOR {:?}; Duration {}; Bytes copied {}; Transfer speed {}; start_pos={}",
@@ -741,7 +901,7 @@ where
                     path: path.to_string_lossy().to_string(),
                 }
             }
-            Err(err) => {
+            (None, Err(err)) => {
                 slog::warn!(self.logger, "Error during STOR transfer after {}: {:?}", HumanDuration(duration), err);
 
                 // only register transfer errors for a single file transfer once
@@ -781,27 +941,22 @@ where
             Err(err) => return data_connection_failed(&self.logger, "APPE", err),
         };
         let start_time = Instant::now();
-        let (abort_tx, abort_rx) = oneshot::channel();
-        let aborted = Arc::new(AtomicBool::new(false));
-        let input = AbortableReader::new(input, abort_rx, Arc::clone(&aborted));
+        let stall = StallWatch::new(self.stall_timeout);
+        let (cut_tx, cut_rx) = oneshot::channel();
+        let cut = Arc::new(OnceLock::new());
+        let input = AbortableReader::new(input, cut_rx, Arc::clone(&cut), stall.clone());
         let put = self.storage.put((*self.user).as_ref().unwrap(), input, path.clone(), start_pos);
-        let put_result = until_complete_or_aborted(put, abort_tx, abort).await;
+        let put_result = until_complete_or_cut(put, cut_tx, abort, &stall).await;
         let duration = start_time.elapsed();
 
-        match put_result {
-            // The backend's reader failed on ABOR, so the upload ended abnormally, whatever the backend made of it.
-            result if aborted.load(Ordering::Relaxed) => {
-                slog::info!(
-                    self.logger,
-                    "APPE {:?} aborted by the client after {}; the storage backend returned {:?}",
-                    &path,
-                    HumanDuration(duration),
-                    result
-                );
-                metrics::inc_transferred("appe", "client-interrupted");
-                ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
+        match (cut.get().copied(), put_result) {
+            // The backend's reader failed on ABOR or a stall, so the upload ended abnormally, whatever the
+            // backend made of it.
+            (Some(cut), result) => {
+                metrics::inc_transferred("appe", cut.metric());
+                cut_short(&self.logger, cut, "APPE", &path, duration, &stall, Some(&result))
             }
-            Ok(bytes) => {
+            (None, Ok(bytes)) => {
                 slog::info!(
                     self.logger,
                     "Successful APPE {:?}; Duration {}; Bytes copied {}; Transfer speed {}; start_pos={}",
@@ -819,7 +974,7 @@ where
                     path: path.to_string_lossy().to_string(),
                 }
             }
-            Err(err) => {
+            (None, Err(err)) => {
                 slog::warn!(self.logger, "Error during APPE transfer after {}: {:?}", HumanDuration(duration), err);
 
                 categorize_and_register_error(&self.logger, &err, "appe");
@@ -844,9 +999,11 @@ where
         };
 
         let start_time = Instant::now();
-        let (mut output, closer) = abortable_writer(output);
+        let stall = StallWatch::new(self.stall_timeout);
+        let (mut output, closer) = abortable_writer(output, stall.clone());
         let (storage, user, list_path, logger) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone(), self.logger.clone());
-        // The shutdown runs under ABOR too: a TLS close_notify can wait on a client that reads no more.
+        // The shutdown runs under ABOR and the stall watch too: a TLS close_notify can wait on a client
+        // that reads no more.
         let list = async move {
             let listed = match command {
                 ListCommand::List => storage.list_fmt((*user).as_ref().unwrap(), list_path).await,
@@ -861,10 +1018,13 @@ where
                 Err(err) => Err(err),
             }
         };
-        let listed = until_sent_or_aborted(list, closer, abort, &self.aborted_calls).await;
-        let Some(list_result) = listed else {
-            metrics::inc_transferred(command.as_lower_str(), "client-interrupted");
-            return aborted_by_abor(&self.logger, command.as_str(), &path, start_time.elapsed());
+        let listed = until_sent_or_cut(list, closer, abort, &stall, &self.aborted_calls).await;
+        let list_result = match listed {
+            Ok(list_result) => list_result,
+            Err(cut) => {
+                metrics::inc_transferred(command.as_lower_str(), cut.metric());
+                return cut_short(&self.logger, cut, command.as_str(), &path, start_time.elapsed(), &stall, None);
+            }
         };
 
         match list_result {
@@ -935,9 +1095,11 @@ where
         };
 
         let start_time = Instant::now();
-        let (mut output, closer) = abortable_writer(output);
+        let stall = StallWatch::new(self.stall_timeout);
+        let (mut output, closer) = abortable_writer(output, stall.clone());
         let (storage, user, list_path, logger) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone(), self.logger.clone());
-        // The shutdown runs under ABOR too: a TLS close_notify can wait on a client that reads no more.
+        // The shutdown runs under ABOR and the stall watch too: a TLS close_notify can wait on a client
+        // that reads no more.
         let list = async move {
             let listed = storage.list((*user).as_ref().unwrap(), list_path).await;
             match listed {
@@ -967,10 +1129,13 @@ where
                 Err(err) => Err(err),
             }
         };
-        let listed = until_sent_or_aborted(list, closer, abort, &self.aborted_calls).await;
-        let Some(list_result) = listed else {
-            metrics::inc_transferred("mlsd", "client-interrupted");
-            return aborted_by_abor(&self.logger, "MLSD", &path, start_time.elapsed());
+        let listed = until_sent_or_cut(list, closer, abort, &stall, &self.aborted_calls).await;
+        let list_result = match listed {
+            Ok(list_result) => list_result,
+            Err(cut) => {
+                metrics::inc_transferred("mlsd", cut.metric());
+                return cut_short(&self.logger, cut, "MLSD", &path, start_time.elapsed(), &stall, None);
+            }
         };
 
         match list_result {
@@ -1196,6 +1361,7 @@ where
             cwd: session.cwd.clone(),
             ftps_mode,
             tls_handshake_timeout: session.data_timeouts.tls_handshake,
+            stall_timeout: session.data_timeouts.stall,
             logger,
             aborted_calls: session.aborted_calls.clone(),
         };
@@ -1354,10 +1520,14 @@ impl ListCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{ABORTED_CALL_GRACE, AbortedBackendCall, AbortedBackendCalls, Settled, abortable_writer, nlst_failure, wait_for_command};
+    use super::{
+        ABORTED_CALL_GRACE, AbortableReader, AbortedBackendCall, AbortedBackendCalls, Cut, Settled, StallWatch, abortable_writer, nlst_failure,
+        until_complete_or_cut, until_sent_or_cut, wait_for_command,
+    };
     use crate::server::chancomms::{DataChanCmd, QueuedCommand, transfer_handle};
     use crate::storage::{Error, ErrorKind};
     use std::sync::Arc;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
@@ -1415,7 +1585,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn abor_fails_a_write_waiting_on_a_full_data_connection() {
         let (connection, _client) = tokio::io::duplex(8);
-        let (mut writer, closer) = abortable_writer(Box::new(connection));
+        let (mut writer, closer) = abortable_writer(Box::new(connection), StallWatch::new(PATIENCE));
         let (full, filled) = oneshot::channel();
         let writing = tokio::spawn(async move {
             tokio::io::AsyncWriteExt::write_all(&mut writer, &[0; 8]).await.unwrap();
@@ -1424,9 +1594,62 @@ mod tests {
         });
         filled.await.unwrap();
 
-        closer.close();
+        closer.close(Cut::Abor);
         let written = tokio::time::timeout(PATIENCE, writing).await.expect("the write still waits").unwrap();
         assert_eq!(written.map_err(|err| err.kind()), Err(std::io::ErrorKind::ConnectionAborted));
+    }
+
+    const STALL: Duration = Duration::from_millis(100);
+
+    // A download whose client reads no more is cut short once no byte has moved for the stall timeout: the
+    // data connection is closed, the backend's write waiting on it fails with TimedOut, and the transfer is
+    // told it stalled, whatever the backend makes of the failed write. The backend's call is kept for the
+    // next transfer, as after ABOR.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_download_whose_client_reads_no_more_is_cut_short_as_stalled() {
+        let (connection, _client) = tokio::io::duplex(8);
+        let stall = StallWatch::new(STALL);
+        let (mut writer, closer) = abortable_writer(Box::new(connection), stall.clone());
+        let (written_tx, written) = oneshot::channel();
+        let send = async move {
+            let wrote = tokio::io::AsyncWriteExt::write_all(&mut writer, &[0; 9]).await;
+            written_tx.send(wrote.map_err(|err| err.kind())).unwrap();
+        };
+        let (_handle, mut abort) = transfer_handle(1, true);
+        let calls = AbortedBackendCalls::default();
+
+        let sent = tokio::time::timeout(PATIENCE, until_sent_or_cut(send, closer, &mut abort, &stall, &calls)).await;
+        assert_eq!(sent.expect("the stalled download was not cut short"), Err(Cut::Stalled));
+        let written = tokio::time::timeout(PATIENCE, written).await.expect("the backend's write still waits");
+        assert_eq!(written.unwrap(), Err(std::io::ErrorKind::TimedOut));
+    }
+
+    // An upload whose client sends nothing is cut short once the stall timeout runs out: the backend's read
+    // fails with TimedOut, and the reader tells the transfer it stalled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_upload_whose_client_sends_nothing_is_cut_short_as_stalled() {
+        let (connection, _client) = tokio::io::duplex(8);
+        let stall = StallWatch::new(STALL);
+        let (cut_tx, cut_rx) = oneshot::channel();
+        let cut = Arc::new(OnceLock::new());
+        let mut input = AbortableReader::new(connection, cut_rx, Arc::clone(&cut), stall.clone());
+        let put = async move {
+            let mut buffer = Vec::new();
+            let read = tokio::io::AsyncReadExt::read_to_end(&mut input, &mut buffer).await;
+            read.map_err(|err| err.kind())
+        };
+        let (_handle, mut abort) = transfer_handle(1, true);
+
+        let put_result = tokio::time::timeout(PATIENCE, until_complete_or_cut(put, cut_tx, &mut abort, &stall)).await;
+        assert_eq!(put_result.expect("the stalled upload was not cut short"), Err(std::io::ErrorKind::TimedOut));
+        assert_eq!(cut.get(), Some(&Cut::Stalled));
+    }
+
+    // A stall timeout beyond what the clock counts, such as Duration::MAX, never stalls, rather than
+    // overflowing the clock.
+    #[test]
+    fn a_stall_timeout_beyond_the_clock_never_stalls() {
+        assert_eq!(StallWatch::new(Duration::MAX).deadline(), None);
     }
 
     // The backend call an aborted transfer left running is waited for, not cancelled, when it ends within

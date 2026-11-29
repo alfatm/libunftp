@@ -52,6 +52,10 @@ const HASTE: Duration = Duration::from_millis(500);
 const POOLED_ADDR: &str = "127.0.0.1:2163";
 const POOLED_PASSIVE_PORTS: std::ops::RangeInclusive<u16> = 2180..=2182;
 
+/// The FTPS server, cutting short a transfer once no byte has moved on its data connection for [`STALL`].
+const STALLING_ADDR: &str = "127.0.0.1:2172";
+const STALL: Duration = Duration::from_millis(500);
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -84,6 +88,14 @@ const PANICKING: &str = "held-panicking";
 /// holds until the probe releases it, then finds no file: its error reports [`Seen::Answered`] once the
 /// server is done with it.
 const SLOW_METADATA: &str = "slow-metadata";
+
+/// `RETR` of a file whose name starts with this sends bytes for as long as the client reads them.
+const ENDLESS: &str = "endless";
+
+/// `RETR` of a file whose name starts with this sends [`LARGE_LEN`] bytes: more than the loopback's socket
+/// buffers hold, so the server writes for as long as the client takes to read them.
+const LARGE: &str = "large";
+const LARGE_LEN: u64 = 32 << 20;
 
 /// Opens the data connection at `addr` and secures it with TLS. The server takes the handshake only once
 /// it has the transfer command.
@@ -366,7 +378,14 @@ impl StorageBackend<DefaultUser> for TestStorage {
         Ok(CONTENT.len() as u64)
     }
 
-    async fn get<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, _path: P, start_pos: u64) -> Result<Box<dyn AsyncRead + Send + Sync + Unpin>> {
+    async fn get<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P, start_pos: u64) -> Result<Box<dyn AsyncRead + Send + Sync + Unpin>> {
+        let name = file_name(path.as_ref());
+        if name.starts_with(ENDLESS) {
+            return Ok(Box::new(tokio::io::repeat(b'x')));
+        }
+        if name.starts_with(LARGE) {
+            return Ok(Box::new(tokio::io::repeat(b'x').take(LARGE_LEN)));
+        }
         let rest = CONTENT.as_bytes().get(start_pos as usize..).unwrap_or_default();
         Ok(Box::new(Cursor::new(rest.to_vec())))
     }
@@ -472,6 +491,17 @@ async fn run_pooled_with_test_storage(addr: &'static str) {
     server.listen(addr).await.unwrap();
 }
 
+async fn run_stalling_with_test_storage(addr: &'static str) {
+    let server = ServerBuilder::new(Box::new(|| TestStorage))
+        .authenticator(Arc::new(TestAuthenticator {}))
+        .greeting("Welcome test")
+        .ftps(CERTS, KEY)
+        .data_stall_timeout(STALL)
+        .build()
+        .unwrap();
+    server.listen(addr).await.unwrap();
+}
+
 /// Starts the servers once, on a multi-threaded runtime of their own, so that the server's tasks run in
 /// parallel whatever runtime the test that starts them uses, and outlive it.
 fn initialize() {
@@ -486,6 +516,7 @@ fn initialize() {
                     run_with_test_storage(IMPATIENT_ADDR, false, Some(1), None),
                     run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
                     run_pooled_with_test_storage(POOLED_ADDR),
+                    run_stalling_with_test_storage(STALLING_ADDR),
                 );
             })
         });
@@ -1672,4 +1703,130 @@ async fn stou_after_rest_is_written_from_the_start() {
         Some(&0),
         "STOU consumes the REST offset, so the STOR after it starts at 0"
     );
+}
+
+const STALLED: &str = "426 Data connection stalled; transfer aborted";
+
+/// Reads the data connection until the server closes it, and fails if it does not in time.
+async fn drain(mut data: impl AsyncRead + Unpin) {
+    let drained = tokio::time::timeout(PATIENCE, tokio::io::copy(&mut data, &mut tokio::io::sink())).await;
+    // A TLS connection the server closes without close_notify ends with an error; it ends all the same.
+    let _ = drained.expect("the data connection was not closed in time");
+}
+
+// A download whose client stops reading is cut short once no byte has moved on its data connection for the
+// server's stall timeout: it gets 426 and its data connection is closed, rather than holding the transfer,
+// and the session, open for good. The session goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_to_a_client_that_reads_no_more_gets_426() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {ENDLESS}.bin"), "150 Sending data").await;
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(client.reply().await, STALLED);
+    drain(data).await;
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// The same under TLS: the stall is the TLS connection's, once its handshake is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_download_to_a_client_that_reads_no_more_gets_426() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+    client.command("PBSZ 0", "200 OK").await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {ENDLESS}-tls.bin"), "150 Sending data").await;
+    let data = tls_pasv_connect(addr).await;
+    assert_eq!(client.reply().await, STALLED);
+    drain(data).await;
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// An upload whose client connects and sends nothing is cut short too. The backend's read fails with
+// TimedOut, and the transfer gets 426 whatever the backend makes of that failure: this one answers it as
+// a closed connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_whose_client_sends_nothing_gets_426() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+    let name = format!("{WATCHED}-silent-upload.txt");
+    let (mut seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(client.reply().await, STALLED);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::TimedOut)));
+    assert_eq!(read_to_end(data).await, "", "the stalled data connection is closed");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// A listing the backend takes longer to start than the stall timeout is cut short as well, LIST, NLST and
+// MLSD alike: no byte moved, whatever the reason. The backend's call is left to end once it is released,
+// and the next listing waits for it, as after ABOR.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_the_backend_holds_past_the_stall_timeout_gets_426() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+
+    for command in ["LIST", "NLST", "MLSD"] {
+        let name = format!("{HELD}-stalled-listing-{command}");
+        let (mut seen, release) = probe(&name);
+
+        let addr = client.pasv().await;
+        client.command(&format!("{command} {name}"), "150 Sending directory list").await;
+        let data = tcp_pasv_connect(addr).await.unwrap();
+        assert_eq!(next(&mut seen).await, Seen::Started, "the backend lists for {command}");
+        assert_eq!(client.reply().await, STALLED, "reply to {command}");
+        assert_eq!(read_to_end(data).await, "", "the stalled data connection of {command} is closed");
+        release.send(()).unwrap();
+    }
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// An upload whose client sends a byte at a time, each well within the stall timeout of the last, is not
+// cut short however long it takes in all: four times the stall timeout here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_upload_that_keeps_moving_is_not_cut_short() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+    let name = format!("{WATCHED}-slow-upload.txt");
+    let (mut seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    for _ in 0..20 {
+        data.write_all(b"x").await.unwrap();
+        tokio::time::sleep(STALL / 5).await;
+    }
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(20)));
+    assert_eq!(client.reply().await, "226 File successfully written");
+}
+
+// A download whose client reads slowly but steadily is not cut short either: the client takes a megabyte
+// at a time, pausing a fifth of the stall timeout in between, so the server, its socket buffers full,
+// writes on for several times the stall timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_download_that_keeps_moving_is_not_cut_short() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {LARGE}.bin"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut chunk = vec![0_u8; 1 << 20];
+    for megabyte in 0..LARGE_LEN >> 20 {
+        let read = tokio::time::timeout(PATIENCE, data.read_exact(&mut chunk)).await.expect("no data in time");
+        read.unwrap_or_else(|err| panic!("the download ended within its megabyte {megabyte}: {err}"));
+        tokio::time::sleep(STALL / 5).await;
+    }
+    assert_eq!(read_to_end(data).await, "", "the download is longer than it should be");
+    assert_eq!(client.reply().await, "226 Successfully sent");
 }

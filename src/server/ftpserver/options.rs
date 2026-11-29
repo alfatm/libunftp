@@ -33,6 +33,10 @@ pub(crate) const DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_
 // The same handshake on the control connection, after `AUTH TLS`: a client that has not ended it by then
 // is not going to.
 pub(crate) const DEFAULT_FTPS_CONTROL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+// vsftpd's `data_connection_timeout`, and the 5 minutes lftp and rclone wait on a silent data connection
+// before they give up themselves: a transfer no byte of which moved for that long is not coming back.
+// ProFTPD's hour keeps a dead transfer, and the session it holds open, far longer than any client waits.
+pub(crate) const DEFAULT_DATA_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// A helper trait to customize how the server binds to ports
 #[async_trait]
