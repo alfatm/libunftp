@@ -1189,7 +1189,7 @@ impl ListCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{AbortedBackendCall, AbortedBackendCalls, nlst_failure, wait_for_command};
+    use super::{AbortedBackendCall, AbortedBackendCalls, abortable_writer, nlst_failure, wait_for_command};
     use crate::server::chancomms::{DataChanCmd, QueuedCommand, transfer_handle};
     use crate::storage::{Error, ErrorKind};
     use std::sync::Arc;
@@ -1241,6 +1241,27 @@ mod tests {
         let waited = tokio::time::timeout(PATIENCE, wait_for_command(&logger, &mut rx)).await;
         let command = waited.expect("still waiting for a command").map(|queued| queued.command);
         assert_eq!(command, Some(queued_retr().command), "a command sent before the channel closed is received");
+    }
+
+    // ABOR fails a write that waits on a full data connection at once: closing the connection wakes the
+    // task writing, which would otherwise wait for room that never comes. The writing task signals once
+    // the connection is full, and on a single-threaded runtime the test runs again only once that task's
+    // write is pending.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abor_fails_a_write_waiting_on_a_full_data_connection() {
+        let (connection, _client) = tokio::io::duplex(8);
+        let (mut writer, closer) = abortable_writer(Box::new(connection));
+        let (full, filled) = oneshot::channel();
+        let writing = tokio::spawn(async move {
+            tokio::io::AsyncWriteExt::write_all(&mut writer, &[0; 8]).await.unwrap();
+            full.send(()).unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut writer, &[0; 1]).await
+        });
+        filled.await.unwrap();
+
+        closer.close();
+        let written = tokio::time::timeout(PATIENCE, writing).await.expect("the write still waits").unwrap();
+        assert_eq!(written.map_err(|err| err.kind()), Err(std::io::ErrorKind::ConnectionAborted));
     }
 
     // The backend call an aborted transfer left running is waited for, not cancelled, when it ends within
