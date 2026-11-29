@@ -285,3 +285,33 @@ fn fs_metadata_says_not_available_only_for_a_missing_file() {
         "a file in a directory the user may not search is not a missing file (is the test running as root?)"
     );
 }
+
+// APPE writes at the length `metadata` reports. For a symbolic link that is the link's own length, while
+// writing follows the link to its target, so the write would cut the target down to the link's length.
+// A write at an offset through a link is refused and leaves the target whole; one at an offset into a
+// plain file appends to it, and one from the start through the link still writes the target.
+#[cfg(unix)]
+#[test]
+fn fs_put_at_an_offset_through_a_symlink_leaves_the_target_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let content = "0123456789".repeat(10);
+    std::fs::write(root.path().join("target.txt"), &content).unwrap();
+    std::os::unix::fs::symlink("target.txt", root.path().join("link.txt")).unwrap();
+    let fs = Filesystem::new(root.path()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let user = DefaultUser {};
+
+    let link_len = rt.block_on(fs.metadata(&user, "/link.txt")).unwrap().len();
+    assert!(link_len < content.len() as u64, "the link's own length is shorter than its target");
+    let appended = rt.block_on(fs.put(&user, b"more".as_ref(), "/link.txt", link_len));
+    assert_eq!(appended.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(root.path().join("target.txt")).unwrap(), content);
+
+    let target_len = rt.block_on(fs.metadata(&user, "/target.txt")).unwrap().len();
+    rt.block_on(fs.put(&user, b"more".as_ref(), "/target.txt", target_len)).unwrap();
+    assert_eq!(std::fs::read_to_string(root.path().join("target.txt")).unwrap(), format!("{content}more"));
+
+    rt.block_on(fs.put(&user, b"new".as_ref(), "/link.txt", 0)).unwrap();
+    assert_eq!(std::fs::read_to_string(root.path().join("target.txt")).unwrap(), "new");
+    assert!(std::fs::symlink_metadata(root.path().join("link.txt")).unwrap().is_symlink());
+}

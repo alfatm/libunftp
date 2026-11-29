@@ -183,6 +183,15 @@ impl<User: UserDetail> StorageBackend<User> for Filesystem {
         // TODO: Add permission checks
 
         let path = strip_prefixes(path.as_ref());
+        if start_pos > 0 {
+            // `metadata`, and so SIZE and APPE, report a symbolic link's own length, while the open below
+            // follows the link: an offset taken from that length would cut the target file short. A failed
+            // look is left to the open, which meets the same path.
+            let existing = cap_fs::symlink_metadata(self.root_fd.clone(), path).await;
+            if matches!(&existing, Ok(meta) if meta.is_symlink()) {
+                return Err(Error::from(ErrorKind::PermissionDenied).with_reply_text("Cannot write at an offset through a symbolic link"));
+            }
+        }
         let mut oo = cap_std::fs::OpenOptions::new();
         oo.write(true).create(true);
         let file = cap_fs::open_with(self.root_fd.clone(), path, oo).await?;

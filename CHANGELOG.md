@@ -17,6 +17,9 @@
 - unftp-sbe-fs: `metadata` answers `PermanentFileNotAvailable` only for a path that names nothing;
   a permission error is `PermissionDenied` and any other failure `LocalError`. Every failure used to
   read as a missing file, so `APPE` to a file whose size could not be read overwrote it.
+- unftp-sbe-fs: Refuse `APPE` and a `REST` upload through a symbolic link with `550`. The offset
+  came from the link's own length, so the write cut the target file down to that length. A `STOR`
+  through a link still writes its target.
 
 ### libunftp 0.25.1
 
