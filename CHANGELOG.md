@@ -89,6 +89,9 @@
   before it, is answered `425` at once rather than with a `150` that nothing followed.
 - libunftp: In the pooled listener mode, a passive port waits `passive_accept_timeout` for the client too; it
   waited for as long as the session lasted.
+- libunftp: In the pooled listener mode, a passive port range of a single port works, and the last port of a range
+  is handed out too. A single port divided by zero, which panicked the listener, and the search for a free port
+  never reached the range's last port.
 
 ### libunftp 0.25.1
 

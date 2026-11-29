@@ -127,12 +127,10 @@ where
     ///
     //#[tracing_attributes::instrument]
     pub async fn reserve(&mut self, session_arc: SharedSession<S, U>) -> Result<u16, SwitchboardError> {
-        let range_size = self.port_range.end() - self.port_range.start();
-
         let randomized_initial_port = {
-            let mut data = [0; 2];
+            let mut data = [0; 4];
             getrandom::fill(&mut data).expect("Error generating random free port to reserve");
-            u16::from_ne_bytes(data)
+            u32::from_ne_bytes(data)
         };
 
         // Claims the next available listening port
@@ -146,8 +144,7 @@ where
                 .expect("BUG: reserve() called on a session with no control_connection details");
             control_connection.source.ip()
         };
-        for i in 0..=range_size {
-            let port = self.port_range.start() + ((randomized_initial_port + i) % range_size);
+        for port in ports_from(&self.port_range, randomized_initial_port) {
             slog::debug!(self.logger, "Trying if port {} is available", port);
             let key = SwitchboardKey::new(control_ip, port);
 
@@ -178,8 +175,50 @@ where
     }
 }
 
+/// Every port of `range` once, starting at the one `offset` picks and wrapping around past the range's
+/// last port. Counts in `u32`, so that a range ending at 65535 and a range of a single port work.
+fn ports_from(range: &RangeInclusive<u16>, offset: u32) -> impl Iterator<Item = u16> + use<> {
+    let start = u32::from(*range.start());
+    // An empty range, its end below its start, has no port.
+    let size = (u32::from(*range.end()) + 1).saturating_sub(start);
+    (0..size).filter_map(move |i| {
+        // `size` is at most 65536, so neither the sum nor `start` plus the remainder overflows.
+        let port = start + (offset % size + i) % size;
+        u16::try_from(port).ok()
+    })
+}
+
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct SocketAddrPair {
     pub source: SocketAddr,
     pub destination: SocketAddr,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ports_from;
+
+    #[test]
+    fn a_single_port_range_gives_its_port() {
+        for offset in [0, 1, 7, u32::MAX] {
+            assert_eq!(ports_from(&(2121..=2121), offset).collect::<Vec<_>>(), vec![2121]);
+        }
+    }
+
+    #[test]
+    fn every_port_of_the_range_is_tried_once_the_last_one_included() {
+        for offset in [0, 1, 2, 3, 4, 5, u32::MAX] {
+            let mut ports: Vec<u16> = ports_from(&(2180..=2184), offset).collect();
+            ports.sort_unstable();
+            assert_eq!(ports, vec![2180, 2181, 2182, 2183, 2184], "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn a_range_ending_at_the_last_port_wraps_without_overflowing() {
+        let ports: Vec<u16> = ports_from(&(65534..=65535), 1).collect();
+        assert_eq!(ports, vec![65535, 65534]);
+        let all = ports_from(&(0..=u16::MAX), u32::MAX).count();
+        assert_eq!(all, 65536);
+    }
 }
