@@ -1031,7 +1031,8 @@ where
                     Ok(bytes) => {
                         slog::info!(
                             self.logger,
-                            "Successful LIST {:?}; Duration {}; Bytes copied {}; Transfer speed {}",
+                            "Successful {} {:?}; Duration {}; Bytes copied {}; Transfer speed {}",
+                            command.as_str(),
                             path,
                             HumanDuration(duration),
                             HumanBytes(bytes),
