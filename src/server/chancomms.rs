@@ -157,8 +157,6 @@ pub enum ControlChanMsg {
     ConnectionReset,
     /// Data connection was closed on purpose or not on purpose. We don't know, but that is FTP
     DataConnectionClosedAfterStor,
-    /// Failed to write data to disk
-    WriteFailed,
     /// Listed the directory successfully
     DirectorySuccessfullyListed,
     /// Failed to list the directory contents
