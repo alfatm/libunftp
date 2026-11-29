@@ -31,9 +31,8 @@
   backend, which wrote the upload at that offset into a new, zero-filled file.
 - libunftp: Answer `ABOR` sent after a transfer command but before its data connection is opened with `426`, then
   `226`, and cancel the transfer: a data connection the client opens for it afterwards is closed.
-- libunftp: Stop refusing `PASV`, `EPSV` and `PORT` while a transfer is in progress. A transfer command still waiting
-  for a data connection that a later `PASV`, `EPSV` or `PORT` replaces is answered with `425`, before that command's
-  reply.
+- libunftp: Answer a transfer command still waiting for its data connection with `425` when a later `PASV`, `EPSV`
+  or `PORT` replaces that data connection, before the reply to the command that replaced it.
 - libunftp: Close the data connection on `ABOR` when no transfer is in progress.
 - libunftp: Close a connection the client opens late to a passive port that a later `PASV` or `EPSV` replaced,
   rather than taking it for the new data connection.
@@ -43,8 +42,9 @@
 - libunftp: Hold off the idle session timeout only while a transfer's data connection is open, not while an opened
   data connection waits for a command.
 - libunftp: While a transfer's data connection is open, answer only `ABOR` and `STAT` at once; any other command,
-  `NOOP` and `QUIT` included, is answered after the transfer's final reply, in the order the client sent it, and the
-  control connection is not read further until then.
+  `NOOP`, `QUIT`, `PASV`, `EPSV` and `PORT` included, is answered after the transfer's final reply, in the order the
+  client sent it, and the control connection is not read further until then. An `ABOR` sent behind such a command is
+  read only after the transfer ends, so it finds nothing to abort.
 
 ### libunftp 0.25.1
 

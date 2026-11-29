@@ -451,7 +451,8 @@ where
 /// learn its status. Any other reply sent then would come before the transfer's final reply, where a
 /// client reading replies in order takes it for that final reply. That holds for NOOP too, a keep-alive
 /// whose reply does not matter while the transfer itself keeps the connection busy, and for QUIT, after
-/// which the connection is to stay open for the transfer's reply (RFC 959, section 4.1.1).
+/// which the connection is to stay open for the transfer's reply (RFC 959, section 4.1.1). An ABOR sent
+/// behind a held command is read only after the transfer ends, so it finds nothing to abort.
 fn answered_during_a_transfer(incoming: &Result<Event, ControlChanError>) -> bool {
     matches!(incoming, Ok(Event::Command(Command::Abor | Command::Stat { .. })))
 }
