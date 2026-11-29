@@ -1446,7 +1446,9 @@ async fn a_transfer_command_after_its_passive_port_timed_out_gets_425_at_once() 
 
 // A data connection from another address than the control connection's is refused. It took the passive
 // port's one connection, so the client cannot open the data connection any more, and the transfer command
-// waiting for it gets 425 at once rather than nothing at all.
+// waiting for it gets 425 at once rather than nothing at all. Linux only: the other address is 127.0.0.2,
+// which Linux routes to the loopback interface and macOS, by default, does not.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_whose_data_connection_comes_from_another_address_gets_425() {
     initialize();

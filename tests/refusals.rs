@@ -23,7 +23,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use unftp_core::auth::DefaultUser;
 use unftp_core::storage::{Error, ErrorKind, Fileinfo, Metadata, Result, StorageBackend};
 
-const ADDR: &str = "127.0.0.1:2159";
+const ADDR: &str = "127.0.0.1:2164";
 
 /// How long a test waits for a reply or for the data connection to close before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
