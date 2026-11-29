@@ -82,6 +82,11 @@
 - libunftp: Answer `ABOR` during a data connection's TLS handshake at once, with `426` for the transfer and `226`;
   they came only once the handshake ended. An upload aborted so no longer reaches the storage backend's `put`
   (`APPE` still reads the file's size with `metadata` first, before the handshake).
+- libunftp: An upload `ABOR` aborted before the storage backend's `put` was called, on a plain data connection
+  too, such as one aborted while `APPE` read the file's size, never reaches `put`: it is answered with `426` and
+  `226`, and the file is left as it was. `put` was called with a reader that failed at once, and a backend that
+  cuts the file down as it opens it, as unftp-sbe-fs does, lost the file's content to a `STOR` the client had
+  aborted.
 - libunftp: Answer a transfer command with `425 Can't open data connection` after its `150` when the client does
   not connect to the passive port within `passive_accept_timeout`, when accepting the connection fails, or when
   the port's connection comes from another address than the control connection's and is refused. The transfer

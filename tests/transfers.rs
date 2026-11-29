@@ -1740,6 +1740,33 @@ async fn abor_during_the_data_connections_tls_handshake_keeps_the_upload_from_th
     assert!(untouched(&name), "the backend saw the upload aborted during the handshake");
 }
 
+// An upload ABOR aborted before the backend's put was called never reaches put, on a plain data connection
+// too: a backend may cut the file down as it opens it (unftp-sbe-fs does), before its first read fails, so
+// put called after the ABOR would lose the file's content. The APPE's backend holds the size lookup it
+// starts with until the ABOR has been read, which the STAT behind it shows, as STAT is answered during a
+// transfer in the order it was sent. The data connection was opened before the APPE, so the transfer is in
+// progress from the APPE on, and the ABOR is counted for it rather than cancelling a transfer waiting for
+// its data connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_aborted_before_put_is_called_never_reaches_put() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{SLOW_METADATA}-appe-aborted.txt");
+    let (mut looking_up, release_lookup) = probe(&name);
+
+    let addr = client.pasv().await;
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    client.command(&format!("APPE {name}"), "150 Ready to receive data").await;
+    assert_eq!(next(&mut looking_up).await, Seen::Started);
+    client.send("ABOR").await;
+    client.stat().await;
+    release_lookup.send(()).unwrap();
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+    assert_eq!(PUT_AT.lock().unwrap().get(&name), None, "put was called for the aborted upload");
+}
+
 // STOU stores a new file under a name the server picks, so a REST before it has nothing to resume, and
 // the upload is written from offset 0. STOR after the same REST is handed the offset, and a STOR after the
 // STOU is not: STOU consumed it.

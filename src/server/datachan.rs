@@ -677,14 +677,10 @@ async fn tls_handshake(
     }
 }
 
-/// The answer to a transfer that ABOR aborted during its data connection's TLS handshake.
-fn aborted_during_handshake(logger: &slog::Logger, command: &str, path: &std::path::Path) -> ControlChanMsg {
-    slog::info!(
-        logger,
-        "{} {:?} aborted by the client during the data connection's TLS handshake",
-        command,
-        path
-    );
+/// The answer to a transfer that ABOR aborted before the storage backend was called for it, such as
+/// during its data connection's TLS handshake.
+fn aborted_before_start(logger: &slog::Logger, command: &str, path: &std::path::Path) -> ControlChanMsg {
+    slog::info!(logger, "{} {:?} aborted by the client before the transfer started", command, path);
     ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
 }
 
@@ -754,7 +750,7 @@ where
                 if start_pos == 0 {
                     metrics::inc_transferred("retr", "client-interrupted");
                 }
-                return aborted_during_handshake(&self.logger, "RETR", &path);
+                return aborted_before_start(&self.logger, "RETR", &path);
             }
             Err(err) => return data_connection_failed(&self.logger, "RETR", err),
         };
@@ -857,7 +853,7 @@ where
                 if start_pos == 0 {
                     metrics::inc_transferred("stor", "client-interrupted");
                 }
-                return aborted_during_handshake(&self.logger, "STOR", &path);
+                return aborted_before_start(&self.logger, "STOR", &path);
             }
             Err(err) => return data_connection_failed(&self.logger, "STOR", err),
         };
@@ -936,7 +932,7 @@ where
             Ok(Some(input)) => input,
             Ok(None) => {
                 metrics::inc_transferred("appe", "client-interrupted");
-                return aborted_during_handshake(&self.logger, "APPE", &path);
+                return aborted_before_start(&self.logger, "APPE", &path);
             }
             Err(err) => return data_connection_failed(&self.logger, "APPE", err),
         };
@@ -993,7 +989,7 @@ where
             Ok(Some(output)) => output,
             Ok(None) => {
                 metrics::inc_transferred(command.as_lower_str(), "client-interrupted");
-                return aborted_during_handshake(&self.logger, command.as_str(), &path);
+                return aborted_before_start(&self.logger, command.as_str(), &path);
             }
             Err(err) => return data_connection_failed(&self.logger, command.as_str(), err),
         };
@@ -1089,7 +1085,7 @@ where
             Ok(Some(output)) => output,
             Ok(None) => {
                 metrics::inc_transferred("mlsd", "client-interrupted");
-                return aborted_during_handshake(&self.logger, "MLSD", &path);
+                return aborted_before_start(&self.logger, "MLSD", &path);
             }
             Err(err) => return data_connection_failed(&self.logger, "MLSD", err),
         };
@@ -1207,7 +1203,12 @@ where
     }
 
     /// The data connection to receive from, once the TLS handshake on it, if any, has succeeded within
-    /// `handshake_timeout`. `None` if ABOR arrived first.
+    /// `handshake_timeout`. `None` if ABOR arrived first, before the handshake, during it, or, on a
+    /// plain data connection, since the transfer started, such as while APPE read the file's size.
+    ///
+    /// An upload so aborted never reaches the backend's `put`. A backend may cut the file down as it
+    /// opens it for writing, before it reads a byte (unftp-sbe-fs sets its length to the offset), so a
+    /// `put` called after ABOR, whose first read fails, would leave nothing of the file it replaced.
     #[tracing_attributes::instrument]
     async fn reader(
         socket: TcpStream,
@@ -1216,14 +1217,21 @@ where
         handshake_timeout: Duration,
         abort: &mut AbortSubscription,
     ) -> std::io::Result<Option<Box<dyn AsyncRead + Send + Unpin + Sync>>> {
-        match ftps_mode {
-            FtpsConfig::Off => Ok(Some(Box::new(MeasuringReader::new(socket, command)))),
+        let input: Box<dyn AsyncRead + Send + Unpin + Sync> = match ftps_mode {
+            FtpsConfig::Off => Box::new(MeasuringReader::new(socket, command)),
             FtpsConfig::Building { .. } => panic!("Illegal state"),
             FtpsConfig::On { tls_config } => {
                 let tls_stream = tls_handshake(socket, tls_config.into(), handshake_timeout, abort).await?;
-                Ok(tls_stream.map(|tls_stream| Box::new(MeasuringReader::new(tls_stream, command)) as Box<dyn AsyncRead + Send + Unpin + Sync>))
+                match tls_stream {
+                    Some(tls_stream) => Box::new(MeasuringReader::new(tls_stream, command)),
+                    None => return Ok(None),
+                }
             }
+        };
+        if abort.is_requested() {
+            return Ok(None);
         }
+        Ok(Some(input))
     }
 
     fn resolve_path(&self, path: Option<String>) -> PathBuf {
