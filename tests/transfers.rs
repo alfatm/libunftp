@@ -756,6 +756,9 @@ async fn a_listing_that_fails_to_send_gets_426() {
         let data = tcp_pasv_connect(addr).await.unwrap();
         assert_eq!(next(&mut seen).await, Seen::Started, "the backend lists for {command}");
         // Closed with a zero linger, the connection is reset, so the server's write of the listing fails.
+        // This relies on loopback delivering the RST within the close itself, before the release lets the
+        // backend list, which Linux does every time. Were the RST to come late, the listing would go out
+        // to the closed socket and the test fail loudly on a `226` instead of the `426`.
         data.set_zero_linger().unwrap();
         drop(data);
         release.send(()).unwrap();

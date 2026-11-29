@@ -297,16 +297,22 @@ where
         let _cancel_aborted_call = CancelAbortedCallOnExit(aborted_calls);
         // A command read while a transfer is in progress that would be answered before the transfer, out
         // of the order the client sent them in, waits here until the transfer's final reply is written.
-        // While one waits, the control connection is not read, so nothing more is buffered.
+        // While one waits, the control connection is not read, so nothing more is buffered, and an ABOR
+        // the client sent behind the command is read only once the transfer has ended: it cannot abort
+        // the transfer, and gets the 226 of an ABOR with no transfer in progress.
         let mut held: Option<Result<Event, ControlChanError>> = None;
         // The replies to a command read while a transfer command waited for its data connection, when the
         // client opened the connection while the command was handled. They are written after the
         // transfer's final reply and the ABORs' 226, as if the command had been read during the transfer,
-        // and, as while a command is held, the control connection is not read until then. A command whose
-        // handler answers later, through the control channel's messages (SIZE, MDTM and the like), is
-        // caught as its reply arrives: every command read during a transfer but ABOR and STAT without a
-        // path waits for the transfer's end, and those two are answered by their handlers, so a reply that
-        // arrives as a message during a transfer belongs to a command read before it.
+        // and, as while a command is held, the control connection is not read until then, so an ABOR
+        // behind the command is read only after the transfer too. A command whose handler answers later,
+        // through the control channel's messages (SIZE, MDTM and the like), is caught as its reply
+        // arrives: every command read during a transfer but ABOR and STAT without a path waits for the
+        // transfer's end, and those two are answered by their handlers, so a reply that arrives as a
+        // message during a transfer belongs to a command read before the transfer started. For one read
+        // while the transfer command waited for its data connection, that is the order the client sent
+        // them in. One the client sent before the transfer command, such as a slow SIZE pipelined with a
+        // RETR, should be answered before the 150, and is answered after the 226 instead.
         let mut replies_after_transfer: Vec<Reply> = Vec::new();
         loop {
             let release_held = match held {
