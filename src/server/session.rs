@@ -77,6 +77,9 @@ where
     // The data loop of that data connection receives its command from this. Taken once the client
     // opens the data connection.
     pub data_cmd_rx: Option<Receiver<QueuedCommand>>,
+    // The id of that data connection, so that a connection the client opens late to a passive port it
+    // has since replaced is not taken for it.
+    pub data_conn_id: u64,
     // The transfer command handed to a data connection and not yet answered with its final reply.
     pub transfer: Option<TransferHandle>,
     // The id of the last transfer handed to a data connection.
@@ -129,6 +132,7 @@ where
             storage,
             data_cmd_tx: None,
             data_cmd_rx: None,
+            data_conn_id: 0,
             transfer: None,
             last_transfer_id: 0,
             control_msg_tx: None,

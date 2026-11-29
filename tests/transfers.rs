@@ -705,6 +705,39 @@ async fn a_transfer_whose_data_connection_a_pasv_replaced_gets_425() {
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
+// A connection the client opens to a passive port after a later PASV replaced it is closed: it does not take
+// the place of the data connection set up last, which carries the next transfer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_connection_to_a_replaced_passive_port_is_closed() {
+    initialize();
+    let mut client = Client::login().await;
+
+    let replaced = client.pasv().await;
+    let addr = client.pasv().await;
+    let late = tcp_pasv_connect(replaced).await.unwrap();
+    assert_eq!(read_to_end(late).await, "", "the late connection is closed");
+
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A data connection the client opened and then replaced with another one, before sending a transfer
+// command, can get no command any more. It is closed, rather than left open waiting for one. The NOOP
+// gives the server time to take the connection before the PASV that replaces it, which is the order this
+// test is about; a connection taken only after the PASV is closed too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_data_connection_replaced_before_its_command_is_closed() {
+    initialize();
+    let mut client = Client::login().await;
+
+    let addr = client.pasv().await;
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    client.command("NOOP", "200 Successfully did nothing").await;
+    client.pasv().await;
+    assert_eq!(read_to_end(data).await, "", "the replaced data connection is closed");
+}
+
 // The control connection does not time out while its transfer is in progress, however long the transfer
 // takes. A session idle as long on the same server does: logged in after the busy session's last
 // command, it times out after the busy session would have.

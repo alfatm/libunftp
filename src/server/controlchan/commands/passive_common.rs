@@ -67,8 +67,10 @@ pub(crate) fn try_port_range(local_addr: SocketAddr, passive_ports: RangeInclusi
 // a transfer command still waiting for the earlier one to be opened is answered with 425 (RFC 959,
 // section 5.4, lists it among the replies that may follow the 150). A transfer in progress is left
 // alone, so that it runs to its end and ABOR still reaches it.
+//
+// Returns the id of the new data connection, which a connection accepted for it is checked against.
 #[tracing_attributes::instrument]
-pub(crate) async fn setup_inter_loop_comms<S, U>(session: SharedSession<S, U>, control_loop_tx: Sender<ControlChanMsg>, logger: slog::Logger)
+pub(crate) async fn setup_inter_loop_comms<S, U>(session: SharedSession<S, U>, control_loop_tx: Sender<ControlChanMsg>, logger: slog::Logger) -> u64
 where
     U: UserDetail + 'static,
     S: StorageBackend<U> + 'static,
@@ -84,7 +86,9 @@ where
     }
     session.data_cmd_tx = Some(cmd_tx);
     session.data_cmd_rx = Some(cmd_rx);
+    session.data_conn_id = session.data_conn_id.wrapping_add(1);
     session.control_msg_tx = Some(control_loop_tx);
+    session.data_conn_id
 }
 
 // For legacy mode we choose a data port here and start listening on it while letting the control
@@ -111,14 +115,14 @@ where
 
     let reply = cmd.build_reply(&args, port).await?;
     if reply.is_positive() {
-        setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone(), args.logger.clone()).await;
+        let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone(), args.logger.clone()).await;
         // Open the data connection in a new task and process it.
         // We cannot await this since we first need to let the client know where to connect :-)
         tokio::spawn(async move {
             // Timeout if the client doesn't connect to the socket in a while, to avoid leaving the socket hanging open permanently.
             let r = tokio::time::timeout(Duration::from_secs(15), listener.accept()).await;
             match r {
-                Ok(Ok((socket, _socket_addr))) => datachan::spawn_processing(args.logger, args.session, socket).await,
+                Ok(Ok((socket, _socket_addr))) => datachan::spawn_processing(args.logger, args.session, socket, Some(data_conn)).await,
                 Ok(Err(e)) => slog::error!(args.logger, "Error waiting for data connection: {}", e),
                 Err(_) => slog::warn!(args.logger, "Client did not connect to data port in time"),
             }
@@ -137,8 +141,6 @@ where
     S: StorageBackend<U> + 'static,
     S::Metadata: Metadata,
 {
-    setup_inter_loop_comms(args.session.clone(), args.tx_control_chan, args.logger.clone()).await;
-
     let (oneshot_tx, oneshot_rx) = oneshot::channel::<Result<Reply, PortAllocationError>>();
 
     tx.send(SwitchboardMessage::AssignDataPortCommand(args.session.clone(), oneshot_tx))
@@ -146,7 +148,16 @@ where
         .map_err(|_| ControlChanErrorKind::InternalServerError)?;
 
     match oneshot_rx.await {
-        Ok(Ok(reply)) => Ok(reply),
+        Ok(Ok(reply)) => {
+            // Set up only now that the switchboard has moved the session to its new port, so that a
+            // connection the client opens late to the old one, which the switchboard dispatches until
+            // then, does not take the new data connection's place. The client learns of the new port
+            // only from this reply.
+            if reply.is_positive() {
+                setup_inter_loop_comms(args.session.clone(), args.tx_control_chan, args.logger.clone()).await;
+            }
+            Ok(reply)
+        }
         Ok(Err(_)) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Could not allocate passive port")),
         Err(_) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Internal error: Channel closed")),
     }

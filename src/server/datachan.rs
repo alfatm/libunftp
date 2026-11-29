@@ -711,8 +711,10 @@ where
 /// logger: logger set up with needed context for use by the data channel.
 /// session_arc: the user session that is also shared with the control channel.
 /// socket: the data socket we'll be working with.
+/// data_conn: the id of the data connection the socket was accepted for, if the caller knows it. A
+/// socket accepted for a data connection the client has since replaced is closed.
 #[tracing_attributes::instrument]
-pub async fn spawn_processing<Storage, User>(logger: slog::Logger, session_arc: SharedSession<Storage, User>, mut socket: TcpStream)
+pub async fn spawn_processing<Storage, User>(logger: slog::Logger, session_arc: SharedSession<Storage, User>, mut socket: TcpStream, data_conn: Option<u64>)
 where
     Storage: StorageBackend<User> + 'static,
     Storage::Metadata: Metadata,
@@ -762,10 +764,14 @@ where
                 return;
             }
         };
+        if data_conn.is_some_and(|id| id != session.data_conn_id) {
+            slog::warn!(logger, "Closing a data connection to a data port the client has since replaced");
+            return;
+        }
         let data_cmd_rx = match session.data_cmd_rx.take() {
             Some(rx) => rx,
             None => {
-                // Such as one opened after an ABOR, or after the client set up another data connection.
+                // Such as one opened after an ABOR.
                 slog::warn!(logger, "Closing a data connection that no command waits for");
                 return;
             }

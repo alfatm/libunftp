@@ -69,7 +69,9 @@ where
     pub(crate) async fn dispatch_data_connection(&mut self, mut tcp_stream: tokio::net::TcpStream, connection: SocketAddrPair) {
         match self.switchboard.get_session_by_connection_pair(&connection).await {
             Some(session) => {
-                spawn_processing(self.logger.clone(), session, tcp_stream).await;
+                // The switchboard keeps only the session's latest passive port, so the connection is
+                // for the data connection the session expects.
+                spawn_processing(self.logger.clone(), session, tcp_stream, None).await;
                 self.switchboard.unregister_by_connection_pair(&connection);
             }
             None => {

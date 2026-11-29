@@ -78,8 +78,8 @@ where
             Ok(s) => s,
         };
 
-        passive_common::setup_inter_loop_comms(session.clone(), tx, logger.clone()).await;
-        datachan::spawn_processing(logger, session, stream).await;
+        let data_conn = passive_common::setup_inter_loop_comms(session.clone(), tx, logger.clone()).await;
+        datachan::spawn_processing(logger, session, stream, Some(data_conn)).await;
 
         Ok(Reply::new(ReplyCode::CommandOkay, "PORT command successful"))
     }
