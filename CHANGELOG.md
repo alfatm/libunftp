@@ -117,6 +117,17 @@
 - unftp-core: Document that a stalled transfer's reads in `StorageBackend::put`, and writes in `get_into`, fail
   with `TimedOut`, that the time the backend spends without reading or writing counts toward the stall, and that
   the server answers it with `426` whatever the backend returns.
+- unftp-core: Add `Error::with_reply_text`, the text of the reply a storage error is answered with; the reply code
+  stays its kind's. Every storage error was answered with its kind's fixed text, so a backend could not say why it
+  refused: a file another client holds locked read `File not found`, without the holder. A control character in the
+  text, a CR or LF that would end the reply line and pass the rest off as another reply, is sent as U+FFFD.
+- libunftp: Answer `NLST` with the storage backend's own refusal, its code and its text, as `LIST` is. Every failed
+  `NLST` was answered `550`, which lftp reads as an empty directory for an `NLST` without a path, so a directory the
+  backend refused to list (`552`) read as an empty one; a backend's `451` now reaches the client as `451`. The
+  default `StorageBackend::nlst` keeps the storage error inside the I/O error it returns.
+- libunftp: Answer `MLST` and `STAT` with a path with the storage backend's own refusal, its code and its text.
+  `MLST` answered every refusal with `550`, so a file another client holds locked read as not found, and `STAT`
+  with a path answered every refusal of its listing with `451`, which a client retries.
 
 ### libunftp 0.25.1
 
