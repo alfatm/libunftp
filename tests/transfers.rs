@@ -1306,6 +1306,46 @@ async fn abor_behind_a_command_held_until_the_transfer_ends_aborts_it() {
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
+// Sixteen commands wait for a transfer's end at most; behind them the control connection is not read until
+// they are answered, so an ABOR sent behind sixteen NOOPs during a download is read only after it and finds
+// no transfer: the download's 226, the NOOPs' 200s, then the ABOR's 226. The STAT among them is answered at
+// once and waits for nothing, so the server has read the fifteen NOOPs before it when its 211 arrives, and
+// the sixteenth NOOP and the ABOR, sent in the same write, are already in its buffer. A server that read on
+// past the sixteenth would abort the download as it read the ABOR, before the test releases it.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_behind_sixteen_held_commands_is_read_after_the_transfer() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-abor-behind-sixteen.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    let noops = ["NOOP"; 15].join("\r\n");
+    client.send(&format!("{noops}\r\nSTAT\r\nNOOP\r\nABOR")).await;
+    let mut status = client.reply().await;
+    assert!(status.starts_with("211-"), "unexpected reply to STAT {status:?}");
+    while !status.starts_with("211 ") {
+        status = client.reply().await;
+    }
+    release.send(()).unwrap();
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
+    assert_eq!(next(&mut seen).await, Seen::Wrote(Ok(())));
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    for _ in 0..16 {
+        assert_eq!(client.reply().await, "200 Successfully did nothing");
+    }
+    let abor = client.reply().await;
+    assert!(abor.starts_with("226 "), "unexpected reply to ABOR {abor:?}");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
 // A client may send QUIT during a transfer and close its end of the control connection at once, waiting for
 // the replies. The server reads on during the transfer, so it reads the end of the connection then too, and
 // that end waits behind the QUIT: the transfer runs to its end and gets its reply, then the QUIT gets its own.
