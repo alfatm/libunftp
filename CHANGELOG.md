@@ -14,6 +14,9 @@
   `REST` and `APPE`, and the `ConnectionAborted` read error that tells an upload aborted by `ABOR`
   from a finished one. Document that `StorageBackend::metadata` answers a missing file with
   `PermanentFileNotAvailable` and nothing else, because `APPE` writes from offset 0 on that kind.
+- unftp-sbe-fs: `metadata` answers `PermanentFileNotAvailable` only for a path that names nothing;
+  a permission error is `PermissionDenied` and any other failure `LocalError`. Every failure used to
+  read as a missing file, so `APPE` to a file whose size could not be read overwrote it.
 
 ### libunftp 0.25.1
 

@@ -256,3 +256,32 @@ fn fs_md5() {
 
     assert_eq!("ced0b2edc3ec36e8d914320cb0268359", my_md5);
 }
+
+// APPE writes from offset 0 when `metadata` says the file is not available, so only a path that names
+// nothing may get that kind. A file the user may not look at is refused as such, and APPE then refuses
+// to write to it instead of overwriting it.
+#[cfg(unix)]
+#[test]
+fn fs_metadata_says_not_available_only_for_a_missing_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("locked")).unwrap();
+    std::fs::write(root.path().join("locked/kept.txt"), b"kept").unwrap();
+    let fs = Filesystem::new(root.path()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let user = DefaultUser {};
+
+    let missing = rt.block_on(fs.metadata(&user, "/missing.txt")).unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::PermanentFileNotAvailable);
+    assert_eq!(rt.block_on(fs.metadata(&user, "/locked/kept.txt")).unwrap().len(), 4);
+
+    std::fs::set_permissions(root.path().join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = rt.block_on(fs.metadata(&user, "/locked/kept.txt"));
+    std::fs::set_permissions(root.path().join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        hidden.unwrap_err().kind(),
+        ErrorKind::PermissionDenied,
+        "a file in a directory the user may not search is not a missing file (is the test running as root?)"
+    );
+}

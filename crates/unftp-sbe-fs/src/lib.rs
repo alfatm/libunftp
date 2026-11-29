@@ -73,6 +73,19 @@ fn strip_prefixes(path: &Path) -> &Path {
     }
 }
 
+/// The storage error for a failed look at `path` in [`StorageBackend::metadata`]. Only a path that
+/// names nothing is [`ErrorKind::PermanentFileNotAvailable`]: `APPE` writes from offset 0 on that kind,
+/// so a failure to read the file reported as it would have `APPE` overwrite the file.
+fn stat_failure(err: io::Error) -> Error {
+    let kind = match err.kind() {
+        // A parent that is not a directory leaves nothing at the path either.
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => ErrorKind::PermanentFileNotAvailable,
+        io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+        _ => ErrorKind::LocalError,
+    };
+    Error::new(kind, err)
+}
+
 impl Filesystem {
     /// Create a new Filesystem backend, with the given root. No operations can take place outside
     /// of the root. For example, when the `Filesystem` root is set to `/srv/ftp`, and a client
@@ -107,15 +120,9 @@ impl<User: UserDetail> StorageBackend<User> for Filesystem {
     #[tracing_attributes::instrument]
     async fn metadata<P: AsRef<Path> + Send + Debug>(&self, _user: &User, path: P) -> Result<Self::Metadata> {
         let path = strip_prefixes(path.as_ref());
-        let fs_meta = cap_fs::symlink_metadata(self.root_fd.clone(), &path)
-            .await
-            .map_err(|_| Error::from(ErrorKind::PermanentFileNotAvailable))?;
+        let fs_meta = cap_fs::symlink_metadata(self.root_fd.clone(), &path).await.map_err(stat_failure)?;
         let target = if fs_meta.is_symlink() {
-            Some(
-                self.root_fd
-                    .read_link_contents(path)
-                    .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, e))?,
-            )
+            Some(self.root_fd.read_link_contents(path).map_err(stat_failure)?)
         } else {
             None
         };
