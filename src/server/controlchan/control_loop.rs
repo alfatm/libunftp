@@ -303,8 +303,10 @@ where
         // client opened the connection while the command was handled. They are written after the
         // transfer's final reply and the ABORs' 226, as if the command had been read during the transfer,
         // and, as while a command is held, the control connection is not read until then. A command whose
-        // handler answers later, through the control channel's messages (SIZE, MDTM and the like), is not
-        // caught by this: its reply is written as it arrives.
+        // handler answers later, through the control channel's messages (SIZE, MDTM and the like), is
+        // caught as its reply arrives: every command read during a transfer but ABOR and STAT without a
+        // path waits for the transfer's end, and those two are answered by their handlers, so a reply that
+        // arrives as a message during a transfer belongs to a command read before it.
         let mut replies_after_transfer: Vec<Reply> = Vec::new();
         loop {
             let release_held = match held {
@@ -372,16 +374,16 @@ where
             // A transfer ends, as far as the session is concerned, as its final reply is written, and the
             // ABORs it received are answered right after that reply (RFC 959, section 4.1.3), so that no
             // command is handled in between.
-            let (incoming, replies_after) = match incoming {
+            let (incoming, replies_after, transfer_reply) = match incoming {
                 Some(Ok(Event::InternalMsg(ControlChanMsg::TransferEnded { id, reply }))) => {
                     let ended = shared_session.lock().await.end_transfer(id);
                     let mut replies_after = vec![abor_reply(); ended.unwrap_or(0)];
                     if ended.is_some() {
                         replies_after.append(&mut replies_after_transfer);
                     }
-                    (Some(Ok(Event::InternalMsg(*reply))), replies_after)
+                    (Some(Ok(Event::InternalMsg(*reply))), replies_after, true)
                 }
-                incoming => (incoming, Vec::new()),
+                incoming => (incoming, Vec::new(), false),
             };
             match incoming {
                 None => {} // Loop again
@@ -403,10 +405,11 @@ where
                     }
 
                     let auth_tls = matches!(event, Event::Command(Command::Auth { protocol: AuthParam::Tls }));
-                    // ABOR and STAT are answered during a transfer anyway, the TLS handshake follows the
-                    // reply to AUTH TLS at once, and QUIT cancelled the transfer it found waiting.
-                    let answered_anyway = auth_tls || matches!(event, Event::Command(Command::Abor | Command::Stat { .. } | Command::Quit));
+                    // ABOR and STAT without a path are answered during a transfer anyway, the TLS handshake
+                    // follows the reply to AUTH TLS at once, and QUIT cancelled the transfer it found waiting.
+                    let answered_anyway = auth_tls || matches!(event, Event::Command(Command::Abor | Command::Stat { path: None } | Command::Quit));
                     let waits_for_transfer = queued_at_read.filter(|_| !answered_anyway);
+                    let late_reply = !transfer_reply && matches!(event, Event::InternalMsg(_));
 
                     // TODO: Handle Event::InternalMsg(InternalMsg::PlaintextControlChannel)
 
@@ -421,13 +424,14 @@ where
                                         ..
                                     }
                                 );
-                            let (replies_first, connected_since) = {
+                            let (replies_first, after_transfer) = {
                                 let mut session = shared_session.lock().await;
                                 let connected_since = waits_for_transfer.is_some() && session.transfer_in_progress_id() == waits_for_transfer;
-                                (std::mem::take(&mut session.replies_first), connected_since)
+                                let after_transfer = connected_since || (late_reply && session.transfer_in_progress());
+                                (std::mem::take(&mut session.replies_first), after_transfer)
                             };
                             let replies = replies_first.into_iter().chain(std::iter::once(reply)).chain(replies_after);
-                            if connected_since {
+                            if after_transfer {
                                 replies_after_transfer.extend(replies);
                                 Ok(start_tls)
                             } else {
@@ -488,14 +492,15 @@ where
 }
 
 /// Tells if a command read while a transfer is in progress is handled at once rather than after the
-/// transfer: ABOR, and STAT, which RFC 959 (section 4.1.3) lets the client send during a transfer to
-/// learn its status. Any other reply sent then would come before the transfer's final reply, where a
-/// client reading replies in order takes it for that final reply. That holds for NOOP too, a keep-alive
-/// whose reply does not matter while the transfer itself keeps the connection busy, and for QUIT, after
-/// which the connection is to stay open for the transfer's reply (RFC 959, section 4.1.1). An ABOR sent
-/// behind a held command is read only after the transfer ends, so it finds nothing to abort.
+/// transfer: ABOR, and STAT without a path, which RFC 959 (section 4.1.3) lets the client send during a
+/// transfer to learn its status. Any other reply sent then would come before the transfer's final reply,
+/// where a client reading replies in order takes it for that final reply. That holds for STAT with a
+/// path too, the listing RFC 959 gives "between file transfers", for NOOP, a keep-alive whose reply does
+/// not matter while the transfer itself keeps the connection busy, and for QUIT, after which the
+/// connection is to stay open for the transfer's reply (RFC 959, section 4.1.1). An ABOR sent behind a
+/// held command is read only after the transfer ends, so it finds nothing to abort.
 fn answered_during_a_transfer(incoming: &Result<Event, ControlChanError>) -> bool {
-    matches!(incoming, Ok(Event::Command(Command::Abor | Command::Stat { .. })))
+    matches!(incoming, Ok(Event::Command(Command::Abor | Command::Stat { path: None })))
 }
 
 /// The reply to a storage backend's error: its kind's code, with the text the backend set

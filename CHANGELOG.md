@@ -41,9 +41,10 @@
   reply.
 - libunftp: Hold off the idle session timeout only while a transfer's data connection is open, not while an opened
   data connection waits for a command.
-- libunftp: While a transfer's data connection is open, answer only `ABOR` and `STAT` at once; any other command,
-  `NOOP`, `QUIT`, `PASV`, `EPSV` and `PORT` included, is answered after the transfer's final reply, in the order the
-  client sent it, and the control connection is not read further until then. An `ABOR` sent behind such a command is
+- libunftp: While a transfer's data connection is open, answer only `ABOR` and `STAT` without a path at once; any
+  other command, `NOOP`, `QUIT`, `PASV`, `EPSV`, `PORT` and `STAT` with a path (a listing RFC 959 gives between
+  transfers) included, is answered after the transfer's final reply, in the order the client sent it, and the control
+  connection is not read further until then. An `ABOR` sent behind such a command is
   read only after the transfer ends, so it finds nothing to abort.
 - libunftp: `ABOR` aborts a running `RETR`, `LIST`, `NLST` or `MLSD` as it aborts an upload: the data connection is
   closed, the transfer is answered with `426` and the `ABOR` with `226` (RFC 959, section 4.1.3), at once. The
@@ -58,8 +59,9 @@
   reply, which left the client waiting, and `MLSD` answered `450`.
 - libunftp: Answer a command read while a transfer command waits for its data connection after the transfer's final
   reply when the client opens the data connection while the command is handled, as a command read during the
-  transfer is; it was answered at once, ahead of the transfer's reply (a `227` to `PASV` before the `226`). `ABOR`
-  and `STAT` are still answered at once.
+  transfer is; it was answered at once, ahead of the transfer's reply (a `227` to `PASV` before the `226`). A command
+  whose reply comes from a task of its own (`SIZE`, `MDTM`, `MD5`, `DELE`, `MKD`, `RNFR` and the like) is caught when
+  that reply arrives during the transfer. `ABOR` and `STAT` without a path are still answered at once.
 - libunftp: `QUIT` sent while a transfer command waits for its data connection cancels that transfer, answered with
   `426` before the `221`, rather than leaving it to start under a closed session if the data connection opened as
   `QUIT` was handled.

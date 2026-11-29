@@ -75,7 +75,8 @@ const BIG: &str = "big";
 const BIG_ENTRIES: usize = 80_000;
 
 /// `metadata` of a file whose name starts with this reports to the [`probe`] that it was called, then
-/// holds until the probe releases it, then finds no file.
+/// holds until the probe releases it, then finds no file: its error reports [`Seen::Answered`] once the
+/// server is done with it.
 const SLOW_METADATA: &str = "slow-metadata";
 
 /// Opens the data connection at `addr` and secures it with TLS. The server takes the handshake only once
@@ -104,6 +105,27 @@ enum Seen {
     PolledWhileHeld,
     /// A held download was cancelled while the backend held it: its future was dropped.
     Cancelled,
+    /// The server dropped the error a slow `metadata` returned, so it has made its reply of it.
+    Answered,
+}
+
+/// The cause of the error a slow `metadata` returns. It reports [`Seen::Answered`] when dropped.
+#[derive(Debug)]
+struct ReportsAnswer(mpsc::UnboundedSender<Seen>);
+
+impl std::fmt::Display for ReportsAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no such file")
+    }
+}
+
+impl std::error::Error for ReportsAnswer {}
+
+impl Drop for ReportsAnswer {
+    fn drop(&mut self) {
+        // A test that has ended no longer listens.
+        let _ = self.0.send(Seen::Answered);
+    }
 }
 
 struct Probe {
@@ -240,6 +262,7 @@ impl StorageBackend<DefaultUser> for TestStorage {
             let probe = take_probe(path.as_ref());
             probe.seen.send(Seen::Started).unwrap();
             hold(probe.release, &probe.seen).await;
+            return Err(Error::new(ErrorKind::PermanentFileNotAvailable, ReportsAnswer(probe.seen)));
         }
         Err(Error::from(ErrorKind::PermanentFileNotAvailable))
     }
@@ -946,6 +969,39 @@ async fn a_command_handled_as_the_data_connection_opens_is_answered_after_the_tr
 
     release_lookup.send(()).unwrap();
     assert_eq!(next(&mut looking_up).await, Seen::PolledWhileHeld);
+    release.send(()).unwrap();
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "550 File not found");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// A command whose handler answers from a task of its own, as SIZE does, read while a transfer command waits
+// for its data connection, is answered after the transfer when its reply arrives while the transfer is in
+// progress: the client opened the data connection while the backend looked the file up. The test learns that
+// the server has made its reply of the backend's error before it lets the download end, so the reply would
+// be written first if it were not held back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_from_its_own_task_arriving_during_a_transfer_is_written_after_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let download = format!("{HELD}-download-size-race.txt");
+    let (_seen, release) = probe(&download);
+    let looked_up = format!("{SLOW_METADATA}-size-race.txt");
+    let (mut looking_up, release_lookup) = probe(&looked_up);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {download}"), "150 Sending data").await;
+    client.send(&format!("SIZE {looked_up}")).await;
+    assert_eq!(next(&mut looking_up).await, Seen::Started);
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    release_lookup.send(()).unwrap();
+    assert_eq!(next(&mut looking_up).await, Seen::PolledWhileHeld);
+    assert_eq!(next(&mut looking_up).await, Seen::Answered);
     release.send(()).unwrap();
     let rest = read_to_end(data).await;
     assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
