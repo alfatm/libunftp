@@ -17,6 +17,12 @@ const MAX_LINE_LENGTH: usize = 8192;
 // (RFC 959, section 4.1.3), so every 0xFF a client sends starts a Telnet command: a byte 0xFF in a
 // command's text is sent doubled. 0xFF never occurs in UTF-8, so no command loses a byte to this.
 const IAC: u8 = 0xFF;
+// The Telnet commands of RFC 854 that are two bytes long, IAC and the command: SE, NOP, DM, BRK,
+// IP, AO, AYT, EC, EL and GA.
+const TWO_BYTE_COMMANDS: std::ops::RangeInclusive<u8> = 0xF0..=0xF9;
+// Subnegotiation Begin: the bytes up to IAC SE (Subnegotiation End) are an option's parameters.
+const SB: u8 = 0xFA;
+const SE: u8 = 0xF0;
 // The Telnet commands that are followed by an option byte: WILL, WONT, DO and DONT.
 const NEGOTIATION: std::ops::RangeInclusive<u8> = 0xFB..=0xFE;
 
@@ -30,6 +36,10 @@ enum Telnet {
     Command,
     // After IAC WILL, WONT, DO or DONT: the next byte is the option.
     Option,
+    // After IAC SB: dropping the subnegotiation's bytes.
+    Subnegotiation,
+    // After an IAC inside a subnegotiation: SE ends it.
+    SubnegotiationIac,
 }
 
 // FTPCodec implements tokio's `Decoder` and `Encoder` traits for the control channel, that we'll
@@ -38,14 +48,24 @@ enum Telnet {
 // The decoder takes the Telnet commands out of the incoming bytes before it splits them into
 // lines. A client interrupts a transfer with Telnet's "Interrupt Process" and "Synch" (IAC IP,
 // IAC DM) before ABOR (RFC 959, section 4.1.3), lftp by default; over TLS they arrive inside the
-// TLS stream, and this decoder runs after TLS, so it sees them either way. Every Telnet command
-// is dropped: the server acts on the ABOR that follows IP and the Synch, and the other commands
-// mean nothing on an FTP control connection. Option negotiation (IAC WILL, WONT, DO, DONT and the
-// option) is ignored and not answered, as lftp ignores a server's, since no FTP client asks for an
-// option; IAC IAC is the byte 0xFF.
+// TLS stream, and this decoder runs after TLS, so it sees them either way. The Telnet commands of
+// RFC 854 are dropped: the server acts on the ABOR that follows IP and the Synch, and the other
+// commands mean nothing on an FTP control connection. Option negotiation (IAC WILL, WONT, DO, DONT
+// and the option) is ignored and not answered, as lftp ignores a server's, since no FTP client asks
+// for an option; a subnegotiation (IAC SB up to IAC SE) is dropped whole, its bytes counted against
+// the line's limit so that one that never ends is refused as an overlong line. IAC IAC is the byte
+// 0xFF.
+//
+// An IAC before any other byte is kept, with that byte, as the command's text. A client that does
+// not double a 0xFF in a Latin-1 name breaks RFC 854, but dropping the byte after its 0xFF would
+// make it act on another name, or let the 0xFF eat the line's CR. The commands 0xEC to 0xEF (EOF,
+// SUSP, ABORT of RFC 1184's line mode, EOR of RFC 885) are kept as text too: a client sends them
+// only after agreeing to their option, and this server agrees to none.
 pub struct FtpCodec {
     // The text of the command line read so far, without its Telnet commands.
     line: BytesMut,
+    // The bytes of subnegotiations dropped from the command line read so far.
+    subnegotiated: usize,
     // Where the Telnet decoding stands after the last byte taken into `line`.
     telnet: Telnet,
 }
@@ -54,8 +74,19 @@ impl FtpCodec {
     pub fn new() -> Self {
         FtpCodec {
             line: BytesMut::new(),
+            subnegotiated: 0,
             telnet: Telnet::Text,
         }
+    }
+
+    // Takes a byte of the command's text and tells whether it ends the line.
+    fn text(&mut self, byte: u8) -> bool {
+        self.line.extend_from_slice(&[byte]);
+        byte == b'\n'
+    }
+
+    fn too_long(&self) -> bool {
+        self.line.len().saturating_add(self.subnegotiated) > MAX_LINE_LENGTH
     }
 }
 
@@ -77,26 +108,40 @@ impl Decoder for FtpCodec {
             self.telnet = match (self.telnet, byte) {
                 (Telnet::Text, IAC) => Telnet::Command,
                 (Telnet::Text, _) => {
-                    self.line.extend_from_slice(&[byte]);
-                    line_ended = byte == b'\n';
+                    line_ended = self.text(byte);
                     Telnet::Text
                 }
                 (Telnet::Command, IAC) => {
                     self.line.extend_from_slice(&[IAC]);
                     Telnet::Text
                 }
+                (Telnet::Command, SB) => Telnet::Subnegotiation,
                 (Telnet::Command, _) if NEGOTIATION.contains(&byte) => Telnet::Option,
-                (Telnet::Command, _) | (Telnet::Option, _) => Telnet::Text,
+                (Telnet::Command, _) if TWO_BYTE_COMMANDS.contains(&byte) => Telnet::Text,
+                // A lone IAC: it and the byte after it are text, and that byte may end the line.
+                (Telnet::Command, _) => {
+                    self.line.extend_from_slice(&[IAC]);
+                    line_ended = self.text(byte);
+                    Telnet::Text
+                }
+                (Telnet::Option, _) => Telnet::Text,
+                (Telnet::Subnegotiation, IAC) => Telnet::SubnegotiationIac,
+                (Telnet::SubnegotiationIac, SE) => Telnet::Text,
+                (Telnet::Subnegotiation, _) | (Telnet::SubnegotiationIac, _) => Telnet::Subnegotiation,
             };
-            if line_ended || self.line.len() > MAX_LINE_LENGTH {
+            if matches!(self.telnet, Telnet::Subnegotiation | Telnet::SubnegotiationIac) {
+                self.subnegotiated += 1;
+            }
+            if line_ended || self.too_long() {
                 break;
             }
         }
         buf.advance(taken);
         if line_ended {
             let line = self.line.split();
+            self.subnegotiated = 0;
             Ok(Some(line_parser::parse(line).map_err(ControlChanError::from)))
-        } else if self.line.len() > MAX_LINE_LENGTH {
+        } else if self.too_long() {
             Err(ControlChanErrorKind::CommandLineTooLong.into())
         } else {
             Ok(None)
@@ -217,6 +262,46 @@ mod tests {
         );
     }
 
+    // A client that sends a Latin-1 'ÿ' without doubling it: the 0xFF and the byte after it stay in
+    // the path, and a CR or LF after the lone 0xFF still ends the line.
+    #[test]
+    fn decode_keeps_an_iac_before_a_byte_that_is_no_telnet_command() {
+        assert_eq!(
+            decode_one(b"DELE a\xffb\r\n"),
+            Command::Dele {
+                path: "a\u{FFFD}b".to_string()
+            }
+        );
+        assert_eq!(decode_one(b"DELE a\xff\r\n"), Command::Dele { path: "a\u{FFFD}".to_string() });
+        assert_eq!(decode_one(b"DELE a\xff\n"), Command::Dele { path: "a\u{FFFD}".to_string() });
+        // EOR (0xEF) is a command only under an option this server never agrees to.
+        assert_eq!(
+            decode_one(b"DELE a\xff\xefb\r\n"),
+            Command::Dele {
+                path: "a\u{FFFD}\u{FFFD}b".to_string()
+            }
+        );
+    }
+
+    // A subnegotiation (here TERMINAL-TYPE IS "xterm") is dropped up to IAC SE, with the doubled
+    // IAC and the line break inside it.
+    #[test]
+    fn decode_drops_a_telnet_subnegotiation() {
+        assert_eq!(decode_one(b"\xff\xfa\x18\x00xt\xff\xffe\r\nrm\xff\xf0NOOP\r\n"), Command::Noop);
+    }
+
+    #[test]
+    fn decode_refuses_a_subnegotiation_that_never_ends() {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::from(&b"\xff\xfa"[..]);
+        buf.extend_from_slice(&[b'a'; MAX_LINE_LENGTH - 1]);
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+
+        buf.extend_from_slice(b"a");
+        let err = codec.decode(&mut buf).unwrap_err();
+        assert!(matches!(err.kind(), ControlChanErrorKind::CommandLineTooLong));
+    }
+
     #[test]
     fn decode_reads_a_telnet_command_split_across_reads() {
         let mut codec = FtpCodec::new();
@@ -240,7 +325,7 @@ mod tests {
 
     #[test]
     fn decode_eof_refuses_a_cut_off_line() {
-        for bytes in [&b"NOOP"[..], b"\xff", b"\xff\xfb"] {
+        for bytes in [&b"NOOP"[..], b"\xff", b"\xff\xfb", b"\xff\xfax", b"\xff\xfax\xff"] {
             let mut codec = FtpCodec::new();
             let mut buf = BytesMut::from(bytes);
             assert!(codec.decode_eof(&mut buf).is_err(), "{bytes:?}");
