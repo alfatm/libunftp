@@ -269,3 +269,29 @@ async fn retr_of_a_file_the_backend_refuses_answers_its_code_and_text() {
     assert_eq!(received, "");
     assert_eq!(reply, format!("450 {HOLDER}"));
 }
+
+// MLST answers on the control channel; its refusal carries the backend's kind and text as RETR's does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mlst_of_a_file_the_backend_refuses_answers_its_code_and_text() {
+    let mut client = Client::login().await;
+
+    client.command("MLST free.txt", "250- Listing").await;
+    let facts = client.reply().await;
+    assert!(facts.starts_with(" type=file;"), "unexpected facts {facts:?}");
+    assert_eq!(client.reply().await, "250 End");
+
+    client.command(&format!("MLST {LOCKED}.txt"), &format!("450 {HOLDER}")).await;
+}
+
+// STAT with a path lists over the control channel; the backend's refusal of that listing keeps its kind,
+// rather than turning into a `451` local error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stat_of_a_directory_the_backend_refuses_answers_its_552() {
+    let mut client = Client::login().await;
+
+    client.send("STAT dir").await;
+    let listed = client.reply().await;
+    assert!(listed.starts_with("200 ") && listed.ends_with(ENTRY), "unexpected reply {listed:?}");
+
+    client.command(&format!("STAT {HUGE}"), "552 Exceeded storage allocation").await;
+}

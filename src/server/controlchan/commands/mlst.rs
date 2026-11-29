@@ -10,6 +10,7 @@ use crate::{
         Reply, ReplyCode,
         error::ControlChanError,
         handler::{CommandContext, CommandHandler},
+        storage_error_reply,
     },
     storage::{Metadata, StorageBackend},
 };
@@ -44,14 +45,11 @@ where
 
         let path = if let Some(p) = &self.path { p.clone().into() } else { cwd };
 
+        // A refusal is answered as the other commands answer it: the kind's code, with the text the
+        // backend set, so a file another client holds locked is a `450`, not a `550`.
         let metadata = match storage.metadata((*user).as_ref().unwrap(), &path).await {
             Ok(m) => m,
-            Err(e) => {
-                return Ok(Reply::CodeAndMsg {
-                    code: ReplyCode::FileError,
-                    msg: e.to_string(),
-                });
-            }
+            Err(e) => return Ok(storage_error_reply(&e)),
         };
 
         let facts_str = format_facts(&metadata);

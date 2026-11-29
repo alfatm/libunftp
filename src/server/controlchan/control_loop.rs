@@ -352,7 +352,7 @@ where
 
 /// The reply to a storage backend's error: its kind's code, with the text the backend set
 /// (`Error::with_reply_text`), else the kind's fixed text.
-fn storage_error_reply(error: &Error) -> Reply {
+pub(crate) fn storage_error_reply(error: &Error) -> Reply {
     let (code, fixed) = match error.kind() {
         ErrorKind::ExceededStorageAllocationError => (ReplyCode::ExceededStorageAllocation, "Exceeded storage allocation"),
         ErrorKind::FileNameNotAllowedError => (ReplyCode::BadFileName, "File name not allowed"),
