@@ -56,6 +56,16 @@ const POOLED_PASSIVE_PORTS: std::ops::RangeInclusive<u16> = 2180..=2182;
 const STALLING_ADDR: &str = "127.0.0.1:2172";
 const STALL: Duration = Duration::from_millis(500);
 
+/// The same server as at [`ADDR`], listening dual-stack on every IPv6 address, which takes IPv4 clients
+/// too: their control connections come from IPv4-mapped IPv6 addresses such as [`MAPPED_ADDR`].
+const DUAL_STACK_ADDR: &str = "[::]:2173";
+const MAPPED_ADDR: &str = "[::ffff:127.0.0.1]:2173";
+
+/// The same server as at [`ADDR`], in proxy protocol mode: a test connects to it as the proxy would and
+/// names the client's address in the PROXY header, as connecting to [`PROXIED_CONTROL_PORT`].
+const PROXIED_ADDR: &str = "127.0.0.1:2174";
+const PROXIED_CONTROL_PORT: u16 = 2121;
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -502,6 +512,17 @@ async fn run_stalling_with_test_storage(addr: &'static str) {
     server.listen(addr).await.unwrap();
 }
 
+async fn run_proxied_with_test_storage(addr: &'static str) {
+    let server = ServerBuilder::new(Box::new(|| TestStorage))
+        .authenticator(Arc::new(TestAuthenticator {}))
+        .greeting("Welcome test")
+        .active_passive_mode(ActivePassiveMode::ActiveAndPassive)
+        .proxy_protocol_mode(PROXIED_CONTROL_PORT)
+        .build()
+        .unwrap();
+    server.listen(addr).await.unwrap();
+}
+
 /// Starts the servers once, on a multi-threaded runtime of their own, so that the server's tasks run in
 /// parallel whatever runtime the test that starts them uses, and outlive it.
 fn initialize() {
@@ -517,6 +538,7 @@ fn initialize() {
                     run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
                     run_pooled_with_test_storage(POOLED_ADDR),
                     run_stalling_with_test_storage(STALLING_ADDR),
+                    run_proxied_with_test_storage(PROXIED_ADDR),
                 );
             })
         });
@@ -535,8 +557,20 @@ impl Client {
     }
 
     async fn login_to(addr: &str) -> Client {
+        Client::login_on(Client::connect(addr).await).await
+    }
+
+    /// Logs in to the proxy protocol server at `addr` as a proxy would for a client at `client`.
+    async fn login_through_proxy(addr: &str, client: SocketAddr) -> Client {
+        let mut stream = Client::connect(addr).await;
+        let header = format!("PROXY TCP4 {} 127.0.0.1 {} {PROXIED_CONTROL_PORT}\r\n", client.ip(), client.port());
+        stream.write_all(header.as_bytes()).await.unwrap();
+        Client::login_on(stream).await
+    }
+
+    async fn connect(addr: &str) -> TcpStream {
         let mut errcount = 0;
-        let stream = loop {
+        loop {
             let connected = TcpStream::connect(addr).await;
             match connected {
                 Ok(stream) => break stream,
@@ -546,7 +580,10 @@ impl Client {
                     tokio::time::sleep(Duration::new(1, 0)).await;
                 }
             }
-        };
+        }
+    }
+
+    async fn login_on(stream: TcpStream) -> Client {
         let (replies, commands) = stream.into_split();
         let mut client = Client {
             replies: BufReader::new(replies),
@@ -1555,6 +1592,47 @@ async fn port_to_another_host_is_refused_without_connecting() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(active_data).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A dual-stack server sees an IPv4 client's control connection come from an IPv4-mapped IPv6 address. The
+// client names its IPv4 address in PORT, which is its own: the PORT is answered 200, and the data
+// connection the server opens to it over IPv4 carries the transfer. The server runs in this test alone,
+// so that a host without IPv6 fails this test and not the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn port_from_a_client_on_an_ipv4_mapped_address_carries_a_transfer() {
+    tokio::spawn(run_with_test_storage(DUAL_STACK_ADDR, false, None, None));
+    let mut client = Client::login_to(MAPPED_ADDR).await;
+
+    let (active, port) = active_listener().await;
+    client.command(&port, "200 PORT command successful").await;
+    let active_data = accept(&active).await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(active_data).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// Behind a proxy the control connection comes from the proxy, and a PORT is refused with 502 without the
+// server connecting anywhere, whether it names the client's address the proxy reported or the proxy's
+// own: the data channel takes connections from the proxy's address alone, so the server would close
+// the one it opened to the client. Linux only, for 127.0.0.2 as above.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn port_behind_a_proxy_is_refused_without_connecting() {
+    initialize();
+    let mut client = Client::login_through_proxy(PROXIED_ADDR, "127.0.0.2:40000".parse().unwrap()).await;
+
+    let at_the_client = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let port = at_the_client.local_addr().unwrap().port();
+    let (at_the_proxy, port_to_the_proxy) = active_listener().await;
+    for (listener, command) in [
+        (&at_the_client, format!("PORT 127,0,0,2,{},{}", port >> 8, port & 0xff)),
+        (&at_the_proxy, port_to_the_proxy),
+    ] {
+        client.command(&command, "502 Active mode is not available behind a proxy").await;
+        let connected = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(connected.is_err(), "the server connected for {command}");
+    }
+    client.command("NOOP", "200 Successfully did nothing").await;
 }
 
 // In pooled listener mode the passive ports listen all the time, and the session gives up on the port it

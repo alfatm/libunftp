@@ -96,6 +96,10 @@
   (RFC 2577, section 3), as vsftpd and ProFTPD do, without connecting to it. The server connected, answered
   `200 PORT command successful`, then closed the connection, so the client learned of the refusal only from its
   transfer's failure. A client on an IPv4-mapped IPv6 control connection keeps the data connection `PORT` opens.
+- libunftp: In proxy protocol mode, refuse `PORT` with `502 Active mode is not available behind a proxy`, without
+  connecting anywhere. The data channel takes connections from the proxy's address alone, so a connection made to
+  the client itself is closed at once. `PORT` was checked against the proxy's address: one naming the client was
+  refused as another host, one naming the proxy's host was answered `200` and connected there.
 - libunftp: Add `ServerBuilder::ftps_control_handshake_timeout`, how long the TLS handshake on the control
   connection after `AUTH TLS` may take (15 seconds). A client that does not end it in time has its control
   connection closed; one that sent `AUTH TLS` and then nothing kept its session open for good, as the idle session

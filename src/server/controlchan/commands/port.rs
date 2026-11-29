@@ -68,12 +68,28 @@ where
         let port = ((bytes[4] as u16) << 8) | bytes[5] as u16;
         let addr = SocketAddrV4::new(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]), port);
 
+        // In proxy protocol mode the control connection's peer is the proxy, and the client's address is
+        // the one the proxy reported for it. Behind a proxy the data channel takes only connections from
+        // the proxy's address, as passive ones arrive, so an active-mode connection, made to the client
+        // itself, would be closed as soon as it is open: the PORT is refused rather than answered 200
+        // for a transfer that cannot run. 502, as when active mode is not enabled.
+        let (client, behind_proxy) = {
+            let session = session.lock().await;
+            let client = session.control_connection.map_or(session.source, |pair| pair.source);
+            (client, client != session.source)
+        };
+        if behind_proxy {
+            slog::warn!(logger, "Refusing PORT to {} from {}, a client behind a proxy", addr, client);
+            return Ok(Reply::new(ReplyCode::CommandNotImplemented, "Active mode is not available behind a proxy"));
+        }
+
         // A data connection to another host than the client's is the FTP bounce attack (RFC 2577,
         // section 3): the server would connect wherever the client names, a port scan or a relay on its
         // behalf. The data channel refuses such a connection anyway, so refusing the PORT tells the
         // client at once, before the server connects anywhere. 500, as vsftpd, ProFTPD and Pure-FTPd
-        // answer it; RFC 959 lists it among PORT's replies.
-        let client_ip = session.lock().await.source.ip().to_canonical();
+        // answer it; RFC 959 lists it among PORT's replies. Canonical, so that a client on an
+        // IPv4-mapped IPv6 control connection may name its IPv4 address.
+        let client_ip = client.ip().to_canonical();
         if client_ip != IpAddr::V4(*addr.ip()) {
             slog::warn!(logger, "Refusing PORT to {}, which is not the client's address {}", addr, client_ip);
             return Ok(Reply::new(ReplyCode::CommandSyntaxError, "Illegal PORT command: not the client's address"));
