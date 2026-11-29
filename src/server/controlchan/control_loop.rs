@@ -350,8 +350,7 @@ where
             let (incoming, replies_after) = match incoming {
                 Some(Ok(Event::InternalMsg(ControlChanMsg::TransferEnded { id, reply }))) => {
                     let aborts = shared_session.lock().await.end_transfer(id).unwrap_or(0);
-                    let reply = reply.map_or(ControlChanMsg::CommandChannelReply(Reply::none()), |reply| *reply);
-                    (Some(Ok(Event::InternalMsg(reply))), vec![abor_reply(); aborts])
+                    (Some(Ok(Event::InternalMsg(*reply))), vec![abor_reply(); aborts])
                 }
                 incoming => (incoming, Vec::new()),
             };

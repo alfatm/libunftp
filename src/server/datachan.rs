@@ -318,9 +318,9 @@ fn nlst_failure(err: std::io::Error) -> Error {
     }
 }
 
-/// Tells the control loop that the transfer `id` is over, with its final reply, if any.
-async fn end_transfer(tx: &Sender<ControlChanMsg>, logger: &slog::Logger, id: u64, reply: Option<ControlChanMsg>) {
-    let reply = reply.map(Box::new);
+/// Tells the control loop that the transfer `id` is over, with its final reply.
+async fn end_transfer(tx: &Sender<ControlChanMsg>, logger: &slog::Logger, id: u64, reply: ControlChanMsg) {
+    let reply = Box::new(reply);
     let sent = tx.send(ControlChanMsg::TransferEnded { id, reply }).await;
     if let Err(err) = sent {
         slog::warn!(logger, "Could not send the end of the transfer to the control channel: {:?}", err);
@@ -368,16 +368,16 @@ where
         end_transfer(&control_msg_tx, &logger, abort.id(), reply).await;
     }
 
-    /// Runs the transfer command and tells what to answer it with, if anything.
+    /// Runs the transfer command and tells what to answer it with.
     #[tracing_attributes::instrument]
-    async fn execute_command(self, cmd: DataChanCmd, abort: &mut AbortSubscription) -> Option<ControlChanMsg> {
+    async fn execute_command(self, cmd: DataChanCmd, abort: &mut AbortSubscription) -> ControlChanMsg {
         match cmd {
-            DataChanCmd::Retr { path, start_pos } => Some(self.exec_retr(path, start_pos, abort).await),
-            DataChanCmd::Stor { path, start_pos } => Some(self.exec_stor(path, start_pos, abort).await),
-            DataChanCmd::Appe { path } => Some(self.exec_appe(path, abort).await),
+            DataChanCmd::Retr { path, start_pos } => self.exec_retr(path, start_pos, abort).await,
+            DataChanCmd::Stor { path, start_pos } => self.exec_stor(path, start_pos, abort).await,
+            DataChanCmd::Appe { path } => self.exec_appe(path, abort).await,
             DataChanCmd::List { path, .. } => self.exec_list_variant(path, ListCommand::List, abort).await,
             DataChanCmd::Nlst { path } => self.exec_list_variant(path, ListCommand::Nlst, abort).await,
-            DataChanCmd::Mlsd { path } => Some(self.exec_mlsd(path, abort).await),
+            DataChanCmd::Mlsd { path } => self.exec_mlsd(path, abort).await,
         }
     }
 
@@ -609,14 +609,14 @@ where
         }
     }
 
-    /// Runs LIST or NLST. A listing that could not be sent in full is not answered.
+    /// Runs LIST or NLST.
     #[tracing_attributes::instrument]
-    async fn exec_list_variant(self, path: Option<String>, command: ListCommand, abort: &mut AbortSubscription) -> Option<ControlChanMsg> {
+    async fn exec_list_variant(self, path: Option<String>, command: ListCommand, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.resolve_path(path);
         let output = Self::writer(self.socket, self.ftps_mode.clone(), command.as_lower_str()).await;
         let output = match output {
             Ok(output) => output,
-            Err(err) => return Some(data_connection_failed(&self.logger, command.as_str(), err)),
+            Err(err) => return data_connection_failed(&self.logger, command.as_str(), err),
         };
 
         let start_time = Instant::now();
@@ -636,7 +636,7 @@ where
         let listed = until_sent_or_aborted(list, closer, abort).await;
         let Some((list_result, mut output)) = listed else {
             metrics::inc_transferred(command.as_lower_str(), "client-interrupted");
-            return Some(aborted_by_abor(&self.logger, command.as_str(), &path, start_time.elapsed()));
+            return aborted_by_abor(&self.logger, command.as_str(), &path, start_time.elapsed());
         };
 
         match list_result {
@@ -655,8 +655,9 @@ where
                             TransferSpeed(bytes as f64 / duration.as_secs_f64()),
                         );
                         metrics::inc_transferred(command.as_lower_str(), "success");
-                        Some(ControlChanMsg::DirectorySuccessfullyListed)
+                        ControlChanMsg::DirectorySuccessfullyListed
                     }
+                    // The 150 is out, so the listing ends abnormally, as an aborted one does.
                     Err(e) => {
                         let duration = start_time.elapsed();
                         slog::warn!(
@@ -670,7 +671,7 @@ where
 
                         let err = Error::from(e);
                         categorize_and_register_error(&self.logger, &err, command.as_lower_str());
-                        None
+                        ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
                     }
                 }
             }
@@ -688,7 +689,7 @@ where
 
                 categorize_and_register_error(&self.logger, &err, command.as_lower_str());
 
-                Some(ControlChanMsg::StorageError(err))
+                ControlChanMsg::StorageError(err)
             }
         }
     }
@@ -759,6 +760,7 @@ where
 
                         ControlChanMsg::DirectorySuccessfullyListed
                     }
+                    // The 150 is out, so the listing ends abnormally, as an aborted one does.
                     Err(err) => {
                         slog::warn!(
                             self.logger,
@@ -766,7 +768,7 @@ where
                             HumanDuration(duration),
                             err
                         );
-                        ControlChanMsg::WriteFailed
+                        ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
                     }
                 }
             }
@@ -938,7 +940,7 @@ where
         if let Err(err) = ended {
             slog::error!(logger, "The data channel failed during a transfer: {:?}", err);
             let reply = Reply::new(ReplyCode::LocalError, "Requested action aborted: local error in processing");
-            end_transfer(&control_msg_tx, &logger, id, Some(ControlChanMsg::CommandChannelReply(reply))).await;
+            end_transfer(&control_msg_tx, &logger, id, ControlChanMsg::CommandChannelReply(reply)).await;
         }
     });
 }

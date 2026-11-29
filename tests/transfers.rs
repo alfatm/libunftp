@@ -64,6 +64,12 @@ const HELD: &str = "held";
 /// Like [`HELD`], and `get_into` panics once the probe releases it.
 const PANICKING: &str = "held-panicking";
 
+/// `list` lists [`BIG_ENTRIES`] files in a directory whose name starts with this, each named with 200
+/// characters: a listing of several megabytes, far more than the data connection's buffers hold, so that
+/// sending it to a client that has closed the data connection fails.
+const BIG: &str = "big";
+const BIG_ENTRIES: usize = 80_000;
+
 /// Opens the data connection at `addr` and secures it with TLS. The server takes the handshake only once
 /// it has the transfer command.
 async fn tls_pasv_connect(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
@@ -199,6 +205,13 @@ impl StorageBackend<DefaultUser> for TestStorage {
 
     async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P) -> Result<Vec<Fileinfo<PathBuf, Self::Metadata>>> {
         let name = file_name(path.as_ref());
+        if name.starts_with(BIG) {
+            let entry = |n: usize| Fileinfo {
+                path: PathBuf::from(format!("{n:0>200}")),
+                metadata: Meta { len: 0 },
+            };
+            return Ok((0..BIG_ENTRIES).map(entry).collect());
+        }
         if name.starts_with(HELD) {
             let probe = take_probe(path.as_ref());
             probe.seen.send(Seen::Started).unwrap();
@@ -607,6 +620,27 @@ async fn abor_with_no_transfer_gets_a_single_226() {
     assert_eq!(client.reply().await, "226 Successfully sent");
     client.send("ABOR").await;
     assert!(client.reply().await.starts_with("226 "));
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// A listing the server fails to send in full after its 150, here because the client closed the data
+// connection after reading only its start, ends abnormally: LIST, NLST and MLSD alike are answered with
+// 426 (RFC 959, section 4.1.3), so the client is not left waiting for a reply, and the session goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_that_fails_to_send_gets_426() {
+    initialize();
+    let mut client = Client::login().await;
+
+    for command in ["LIST", "NLST", "MLSD"] {
+        let addr = client.pasv().await;
+        client.command(&format!("{command} {BIG}-dir"), "150 Sending directory list").await;
+        let mut data = tcp_pasv_connect(addr).await.unwrap();
+        let mut start = [0_u8; 100];
+        tokio::time::timeout(PATIENCE, data.read_exact(&mut start)).await.unwrap().unwrap();
+        // Closed with bytes unread, the connection is reset, and the server's next write to it fails.
+        drop(data);
+        assert_eq!(client.reply().await, "426 Connection closed; transfer aborted", "reply to {command}");
+    }
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 

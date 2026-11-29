@@ -50,6 +50,9 @@
   transfer's own `226` used to come, before the `ABOR`'s, only once the backend had sent everything. The backend is
   not waited for: its next write fails with `ConnectionAborted`, as when the client hangs up.
 - unftp-core: Document what `StorageBackend::get_into` sees when the client aborts the download.
+- libunftp: Answer a `LIST`, `NLST` or `MLSD` whose listing cannot be sent in full after its `150`, such as one whose
+  client closed the data connection, with `426 Connection closed; transfer aborted`. `LIST` and `NLST` sent no final
+  reply, which left the client waiting, and `MLSD` answered `450`.
 
 ### libunftp 0.25.1
 

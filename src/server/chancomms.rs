@@ -201,11 +201,11 @@ pub enum ControlChanMsg {
     StorageError(storage::Error),
     /// Reply on the command channel
     CommandChannelReply(Reply),
-    /// The transfer `id` is over and `reply`, if any, is its final reply. The control loop ends the
-    /// session's transfer as it writes the reply, then answers each ABOR the transfer received, so that
-    /// no command is read in between that would find the transfer still in progress or answer an ABOR
+    /// The transfer `id` is over and `reply` is its final reply. The control loop ends the session's
+    /// transfer as it writes the reply, then answers each ABOR the transfer received, so that no
+    /// command is read in between that would find the transfer still in progress or answer an ABOR
     /// before it.
-    TransferEnded { id: u64, reply: Option<Box<ControlChanMsg>> },
+    TransferEnded { id: u64, reply: Box<ControlChanMsg> },
 }
 
 impl fmt::Display for ControlChanMsg {
