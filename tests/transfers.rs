@@ -384,6 +384,33 @@ impl Client {
         let port = u16::from(nums[4]) * 256 + u16::from(nums[5]);
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(nums[0], nums[1], nums[2], nums[3])), port)
     }
+
+    /// Sends STAT and reads its multi-line reply to the end.
+    async fn stat(&mut self) {
+        self.send("STAT").await;
+        let first = self.reply().await;
+        assert!(first.starts_with("211-"), "unexpected reply to STAT {first:?}");
+        let mut line = self.reply().await;
+        while !line.starts_with("211 ") {
+            line = self.reply().await;
+        }
+    }
+}
+
+/// Listens for the data connection of an active-mode transfer, and returns the PORT command that names
+/// the listener.
+async fn active_listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, format!("PORT 127,0,0,1,{},{}", port >> 8, port & 0xff))
+}
+
+async fn accept(listener: &TcpListener) -> TcpStream {
+    tokio::time::timeout(PATIENCE, listener.accept())
+        .await
+        .expect("no data connection in time")
+        .unwrap()
+        .0
 }
 
 async fn read_to_end(mut data: impl AsyncRead + Unpin) -> String {
@@ -487,8 +514,8 @@ async fn abor_after_the_backend_read_the_whole_upload_keeps_it() {
     assert_eq!(client.reply().await, "226 Closed data channel");
 }
 
-// ABOR during a download is answered after the download's own reply. The NOOP shows that the control
-// channel has handled the ABOR while the backend still holds the download.
+// ABOR during a download is answered after the download's own reply. The STAT, which is answered during a
+// transfer, shows that the control channel has handled the ABOR while the backend still holds the download.
 #[tokio::test(flavor = "current_thread")]
 async fn abor_during_retr_is_answered_after_the_transfer() {
     initialize();
@@ -503,7 +530,7 @@ async fn abor_during_retr_is_answered_after_the_transfer() {
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
 
     client.send("ABOR").await;
-    client.command("NOOP", "200 Successfully did nothing").await;
+    client.stat().await;
     release.send(()).unwrap();
     read_to_end(data).await;
     assert_eq!(client.reply().await, "226 Successfully sent");
@@ -559,7 +586,7 @@ async fn second_abor_during_retr_is_answered_after_the_transfer() {
 
     client.send("ABOR").await;
     client.send("ABOR").await;
-    client.command("NOOP", "200 Successfully did nothing").await;
+    client.stat().await;
     release.send(()).unwrap();
     read_to_end(data).await;
     assert_eq!(client.reply().await, "226 Successfully sent");
@@ -634,10 +661,12 @@ async fn appe_fails_when_the_size_of_the_file_cannot_be_read() {
 
 // RFC 959 lists no 425 among the replies to PASV, and a client may set up the data connection of its next
 // transfer while the last one is still running: lftp, out of its sync mode, sends the next PASV without
-// waiting for the 226. PASV, EPSV and PORT during a transfer are answered as at any other time, the
-// transfer runs on to its end, and the data connection set up last carries the next transfer.
+// waiting for the 226. PASV, EPSV and PORT sent during a transfer are not refused, but answered after the
+// transfer's final reply, in the order they were sent, where a client reading replies in order expects
+// them; the data connection set up last carries the next transfer. STAT is still answered during the
+// transfer (RFC 959, section 4.1.3).
 #[tokio::test(flavor = "multi_thread")]
-async fn pasv_epsv_and_port_during_a_transfer_leave_it_running() {
+async fn pasv_epsv_and_port_during_a_transfer_are_answered_after_it() {
     initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-download-busy.txt");
@@ -649,34 +678,31 @@ async fn pasv_epsv_and_port_during_a_transfer_leave_it_running() {
     let mut first = [0_u8; CONTENT.len() / 2];
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
 
-    client.pasv().await;
-    client.send("EPSV").await;
-    let reply = client.reply().await;
-    assert!(reply.starts_with("229 Entering Extended Passive Mode"), "unexpected reply {reply:?}");
-    let active = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = active.local_addr().unwrap().port();
-    client
-        .command(&format!("PORT 127,0,0,1,{},{}", port >> 8, port & 0xff), "200 PORT command successful")
-        .await;
-
+    client.stat().await;
+    let (active, port) = active_listener().await;
+    client.send(&format!("PASV\r\nEPSV\r\n{port}")).await;
     release.send(()).unwrap();
     let rest = read_to_end(data).await;
     assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+    client.pasv_reply().await;
+    let reply = client.reply().await;
+    assert!(reply.starts_with("229 Entering Extended Passive Mode"), "unexpected reply {reply:?}");
+    assert_eq!(client.reply().await, "200 PORT command successful");
 
-    let (active_data, _) = tokio::time::timeout(PATIENCE, active.accept()).await.unwrap().unwrap();
+    let active_data = accept(&active).await;
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(active_data).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
-// A data connection set up during an upload does not take the upload's place: ABOR still reaches the
-// upload and aborts it (RFC 959, section 4.1.3).
+// ABOR reaches an upload in progress (RFC 959, section 4.1.3), and a PASV sent right behind it is answered
+// after the upload's 426 and the ABOR's 226.
 #[tokio::test(flavor = "multi_thread")]
-async fn abor_after_a_pasv_during_an_upload_aborts_the_upload() {
+async fn a_pasv_behind_an_abor_during_an_upload_is_answered_after_it() {
     initialize();
     let mut client = Client::login().await;
-    let name = format!("{WATCHED}-aborted-after-pasv.txt");
+    let name = format!("{WATCHED}-aborted-before-pasv.txt");
     let (mut seen, _release) = probe(&name);
 
     let addr = client.pasv().await;
@@ -685,12 +711,35 @@ async fn abor_after_a_pasv_during_an_upload_aborts_the_upload() {
     data.write_all(b"partial").await.unwrap();
     assert_eq!(next(&mut seen).await, Seen::Started);
 
-    client.pasv().await;
-    client.send("ABOR").await;
+    client.send("ABOR\r\nPASV").await;
     assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
+    client.pasv_reply().await;
     assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
     assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+}
+
+// RFC 959, section 4.1.1: on QUIT during a transfer, "the connection will remain open for result response
+// and the server will then close it". The transfer runs to its end and gets its reply, then the QUIT.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_during_a_transfer_is_answered_after_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-quit.txt");
+    let (_seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    client.send("QUIT").await;
+    release.send(()).unwrap();
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "221 Bye!");
 }
 
 // A transfer command that waits for a data connection the client then replaces with another one can never
@@ -787,7 +836,7 @@ async fn a_transfer_whose_data_channel_panics_gets_451() {
     let mut first = [0_u8; CONTENT.len() / 2];
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
     client.send("ABOR").await;
-    client.command("NOOP", "200 Successfully did nothing").await;
+    client.stat().await;
 
     release.send(()).unwrap();
     assert_eq!(client.reply().await, "451 Requested action aborted: local error in processing");

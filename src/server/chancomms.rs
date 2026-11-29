@@ -23,8 +23,8 @@ pub struct QueuedCommand {
 /// The session's handle on a transfer command, from the moment it is handed to a data connection until
 /// the control loop writes the transfer's final reply. ABOR reaches the transfer through it. A command
 /// still waiting for its data connection is dropped with its handle by `Session::cancel_queued_transfer`,
-/// when ABOR or a new data connection gives up on it. A second transfer command handed to a data
-/// connection while one runs takes the handle's place, and the first can no longer be aborted.
+/// when ABOR or a new data connection gives up on it. While the data connection is open, the control loop
+/// holds back every command but ABOR and STAT, so no second transfer command can take the handle's place.
 #[derive(Debug)]
 pub struct TransferHandle {
     id: u64,

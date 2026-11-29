@@ -193,7 +193,8 @@ where
     }
 
     /// Tells if a transfer command was handed to a data connection that is open, that is, if a transfer
-    /// is in progress. The control channel does not time out then.
+    /// is in progress. The control channel does not time out then, and holds back the commands that
+    /// would be answered before the transfer.
     pub fn transfer_in_progress(&self) -> bool {
         self.transfer.as_ref().is_some_and(|transfer| transfer.connected)
     }

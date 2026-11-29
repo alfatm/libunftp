@@ -293,8 +293,18 @@ where
     let jh = tokio::spawn(async move {
         // The control channel event loop
         slog::info!(logger, "Starting control loop");
+        // A command read while a transfer is in progress that would be answered before the transfer, out
+        // of the order the client sent them in, waits here until the transfer's final reply is written.
+        // While one waits, the control connection is not read, so nothing more is buffered.
+        let mut held: Option<Result<Event, ControlChanError>> = None;
         loop {
-            let incoming = {
+            let release_held = match held {
+                Some(_) => !shared_session.lock().await.transfer_in_progress(),
+                None => false,
+            };
+            let incoming = if release_held {
+                held.take()
+            } else {
                 let mut timeout_delay = Box::pin(tokio::time::sleep(idle_session_timeout));
                 tokio::select! {
                     // A transfer's reply already waiting goes out before a command read at the same
@@ -302,9 +312,18 @@ where
                     // transfer ended.
                     biased;
                     Some(msg) = control_msg_rx.recv() => Some(Ok(Event::InternalMsg(msg))),
-                    cmd = command_source.next() => {
+                    cmd = command_source.next(), if held.is_none() => {
                         match cmd {
-                            Some(cmd_result) => Some(cmd_result.flatten().map(Event::Command)),
+                            Some(cmd_result) => {
+                                let incoming = cmd_result.flatten().map(Event::Command);
+                                let waits = !answered_during_a_transfer(&incoming) && shared_session.lock().await.transfer_in_progress();
+                                if waits {
+                                    held = Some(incoming);
+                                    None
+                                } else {
+                                    Some(incoming)
+                                }
+                            }
                             None => {
                                 slog::info!(logger, "Control connection was closed.");
                                 Some(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)))
@@ -425,6 +444,16 @@ where
     });
 
     Ok(jh)
+}
+
+/// Tells if a command read while a transfer is in progress is handled at once rather than after the
+/// transfer: ABOR, and STAT, which RFC 959 (section 4.1.3) lets the client send during a transfer to
+/// learn its status. Any other reply sent then would come before the transfer's final reply, where a
+/// client reading replies in order takes it for that final reply. That holds for NOOP too, a keep-alive
+/// whose reply does not matter while the transfer itself keeps the connection busy, and for QUIT, after
+/// which the connection is to stay open for the transfer's reply (RFC 959, section 4.1.1).
+fn answered_during_a_transfer(incoming: &Result<Event, ControlChanError>) -> bool {
+    matches!(incoming, Ok(Event::Command(Command::Abor | Command::Stat { .. })))
 }
 
 /// The reply to a storage backend's error: its kind's code, with the text the backend set
