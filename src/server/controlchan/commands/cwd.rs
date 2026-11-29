@@ -45,24 +45,17 @@ where
         let mut session = args.session.lock().await;
         let storage: Arc<Storage> = Arc::clone(&session.storage);
         let path = session.cwd.join(self.path.clone());
-        let tx_success = args.tx_control_chan.clone();
-        let tx_fail = args.tx_control_chan.clone();
         let logger = args.logger;
 
-        match storage.cwd((*session.user).as_ref().unwrap(), path.clone()).await {
+        let changed = storage.cwd((*session.user).as_ref().unwrap(), path.clone()).await;
+        match changed {
             Err(err) => {
                 slog::warn!(logger, "CWD: Failed to change directory {:?}: {} ", path, err);
-                let r = tx_fail.send(ControlChanMsg::StorageError(err)).await;
-                if let Err(e) = r {
-                    slog::warn!(logger, "CWD: Could not send internal message to notify of CWD error: {}", e);
-                }
+                session.loop_msgs.push(ControlChanMsg::StorageError(err));
             }
             _ => {
-                let r = tx_success.send(ControlChanMsg::CwdSuccess).await;
+                session.loop_msgs.push(ControlChanMsg::CwdSuccess);
                 session.cwd.push(path);
-                if let Err(e) = r {
-                    slog::warn!(logger, "CWD: Could not send internal message to notify of CWD success: {}", e);
-                }
             }
         }
 

@@ -40,26 +40,20 @@ where
 {
     #[tracing_attributes::instrument]
     async fn handle(&self, args: CommandContext<Storage, User>) -> Result<Reply, ControlChanError> {
-        let session = args.session.lock().await;
+        let mut session = args.session.lock().await;
         let storage: Arc<Storage> = Arc::clone(&session.storage);
         let path = session.cwd.join(self.path.clone());
         let path_str = path.to_string_lossy().to_string();
-        let tx = args.tx_control_chan.clone();
         let logger = args.logger;
-        match storage.rmd((*session.user).as_ref().unwrap(), path).await {
+        let removed = storage.rmd((*session.user).as_ref().unwrap(), path).await;
+        match removed {
             Err(err) => {
                 slog::warn!(logger, "RMD: Failed to delete directory {}: {}", path_str, err);
-                let r = tx.send(ControlChanMsg::StorageError(err)).await;
-                if let Err(e) = r {
-                    slog::warn!(logger, "RMD: Could not send internal message to notify of RMD error: {}", e);
-                }
+                session.loop_msgs.push(ControlChanMsg::StorageError(err));
             }
             _ => {
                 slog::info!(logger, "RMD: Successfully removed directory {:?}", path_str);
-                let r = tx.send(ControlChanMsg::RmDirSuccess { path: path_str }).await;
-                if let Err(e) = r {
-                    slog::warn!(logger, "RMD: Could not send internal message to notify of RMD success: {}", e);
-                }
+                session.loop_msgs.push(ControlChanMsg::RmDirSuccess { path: path_str });
             }
         }
         Ok(Reply::none())

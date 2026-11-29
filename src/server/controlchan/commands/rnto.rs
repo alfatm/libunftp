@@ -31,12 +31,7 @@ where
 {
     #[tracing_attributes::instrument]
     async fn handle(&self, args: CommandContext<Storage, User>) -> Result<Reply, ControlChanError> {
-        let CommandContext {
-            logger,
-            session,
-            tx_control_chan,
-            ..
-        } = args;
+        let CommandContext { logger, session, .. } = args;
         let mut session = session.lock().await;
         let storage = Arc::clone(&session.storage);
 
@@ -50,18 +45,13 @@ where
         let user = (*session.user).as_ref().unwrap();
         let old_path = from.to_string_lossy().to_string();
         let new_path = to.to_string_lossy().to_string();
-        match storage.rename(user, &from, &to).await {
+        let renamed = storage.rename(user, &from, &to).await;
+        match renamed {
             Ok(_) => {
                 slog::info!(logger, "RNTO: Successfully renamed {:?} to {:?}", from, to);
-                if let Err(err) = tx_control_chan.send(ControlChanMsg::RenameSuccess { old_path, new_path }).await {
-                    slog::warn!(logger, "RNTO: Could not send internal message to notify of RNTO success: {}", err);
-                }
+                session.loop_msgs.push(ControlChanMsg::RenameSuccess { old_path, new_path });
             }
-            Err(err) => {
-                if let Err(err) = tx_control_chan.send(ControlChanMsg::StorageError(err)).await {
-                    slog::warn!(logger, "RNTO: Could not send internal message to notify of RNTO failure: {}", err);
-                }
-            }
+            Err(err) => session.loop_msgs.push(ControlChanMsg::StorageError(err)),
         }
         Ok(Reply::none())
     }

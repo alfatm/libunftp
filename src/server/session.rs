@@ -89,6 +89,11 @@ where
     // Replies a command handler owes to an earlier command, such as the 426 of a transfer ABOR cancels.
     // The control loop writes them, in order, right before the handler's own reply.
     pub(crate) replies_first: Vec<Reply>,
+    // Messages a command handler leaves for the control loop, which handles them, in order, right after
+    // the handler's reply and before anything else. A handler runs in the control loop's own task, so it
+    // does not send them through the control channel: with another task's reply already in the channel's
+    // one slot, the send would wait for the loop to receive, and the loop waits for the handler.
+    pub(crate) loop_msgs: Vec<ControlChanMsg>,
     // The storage backend call a download or a listing that ABOR aborted left running. The next transfer
     // waits for it, up to a grace, before calling the backend, and the control loop cancels it as it ends.
     pub(crate) aborted_calls: AbortedBackendCalls,
@@ -144,6 +149,7 @@ where
             transfer: None,
             last_transfer_id: 0,
             replies_first: Vec::new(),
+            loop_msgs: Vec::new(),
             aborted_calls: AbortedBackendCalls::default(),
             control_msg_tx: None,
             source,

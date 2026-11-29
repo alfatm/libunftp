@@ -63,7 +63,7 @@ const WATCHED: &str = "watched";
 
 /// Like [`WATCHED`], and the backend holds the transfer until the probe releases it: `put` once it has
 /// read to EOF, `get_into` once it has sent the first half of [`CONTENT`], `list` before it lists anything
-/// (it then lists [`HELD_ENTRIES`]).
+/// (it then lists [`HELD_ENTRIES`]), `cwd` before it changes into the directory.
 const HELD: &str = "held";
 const HELD_ENTRIES: [&str; 3] = ["first.txt", "second.txt", "third.txt"];
 
@@ -419,7 +419,12 @@ impl StorageBackend<DefaultUser> for TestStorage {
         Ok(())
     }
 
-    async fn cwd<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, _path: P) -> Result<()> {
+    async fn cwd<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P) -> Result<()> {
+        if file_name(path.as_ref()).starts_with(HELD) {
+            let probe = take_probe(path.as_ref());
+            probe.seen.send(Seen::Started).unwrap();
+            hold(probe.release, &probe.seen).await;
+        }
         Ok(())
     }
 }
@@ -1105,6 +1110,37 @@ async fn a_reply_from_its_own_task_arriving_during_a_transfer_is_written_after_i
     assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
     assert_eq!(client.reply().await, "550 File not found");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// A command whose handler runs in the control loop and answers through a message to it, as CWD does (and
+// RMD, RNTO and QUIT), is answered even when another task's reply fills the control channel's one slot
+// while the handler runs: were the handler to send its message through the channel, it would wait for the
+// loop, which waits for the handler. A slow SIZE's reply is let go while CWD's backend call holds, and the
+// test gives it a moment to reach the channel before it lets CWD end. The server sends it at once, so the
+// test catches the deadlock unless the SIZE task takes longer than that moment. Which of the two replies
+// comes first is not the claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn cwd_is_answered_while_another_reply_fills_the_control_channel() {
+    initialize();
+    let mut client = Client::login().await;
+    let looked_up = format!("{SLOW_METADATA}-beside-cwd.txt");
+    let (mut looking_up, release_lookup) = probe(&looked_up);
+    let dir = format!("{HELD}-cwd-beside-size");
+    let (mut changing, release_cwd) = probe(&dir);
+
+    client.send(&format!("SIZE {looked_up}")).await;
+    assert_eq!(next(&mut looking_up).await, Seen::Started);
+    client.send(&format!("CWD {dir}")).await;
+    assert_eq!(next(&mut changing).await, Seen::Started);
+    release_lookup.send(()).unwrap();
+    assert_eq!(next(&mut looking_up).await, Seen::PolledWhileHeld);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release_cwd.send(()).unwrap();
+
+    let mut replies = [client.reply().await, client.reply().await];
+    replies.sort();
+    assert_eq!(replies, ["250 Successfully changed working directory", "550 File not found"]);
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 

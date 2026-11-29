@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use rustls::ServerConnection;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::SocketAddr,
     ops::RangeInclusive,
@@ -314,14 +314,20 @@ where
         // them in. One the client sent before the transfer command, such as a slow SIZE pipelined with a
         // RETR, should be answered before the 150, and is answered after the 226 instead.
         let mut replies_after_transfer: Vec<Reply> = Vec::new();
+        // The messages the last command's handler left for the loop in the session, handled one a round
+        // before anything else, as a message the handler had sent through the control channel would be.
+        let mut handler_msgs: VecDeque<ControlChanMsg> = VecDeque::new();
         loop {
+            let handler_msg = handler_msgs.pop_front();
             let release_held = match held {
-                Some(_) => !shared_session.lock().await.transfer_in_progress(),
-                None => false,
+                Some(_) if handler_msg.is_none() => !shared_session.lock().await.transfer_in_progress(),
+                _ => false,
             };
             // The transfer that waited for its data connection as the command handled in this round was read.
             let mut queued_at_read: Option<u64> = None;
-            let incoming = if release_held {
+            let incoming = if handler_msg.is_some() {
+                handler_msg.map(|msg| Ok(Event::InternalMsg(msg)))
+            } else if release_held {
                 held.take()
             } else {
                 let mut timeout_delay = Box::pin(tokio::time::sleep(idle_session_timeout));
@@ -434,6 +440,7 @@ where
                                 let mut session = shared_session.lock().await;
                                 let connected_since = waits_for_transfer.is_some() && session.transfer_in_progress_id() == waits_for_transfer;
                                 let after_transfer = connected_since || (late_reply && session.transfer_in_progress());
+                                handler_msgs.extend(session.loop_msgs.drain(..));
                                 (std::mem::take(&mut session.replies_first), after_transfer)
                             };
                             let replies = replies_first.into_iter().chain(std::iter::once(reply)).chain(replies_after);

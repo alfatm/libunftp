@@ -69,6 +69,10 @@
   `QUIT` was handled.
 - libunftp: Close an idle session with `421 Session timed out. Closing control connection` (RFC 959, section 4.2),
   rather than with `221`, the reply to `QUIT`.
+- libunftp: Answer `CWD`, `RMD`, `RNTO` and `QUIT` when the reply of a command answered from a task of its own
+  (`SIZE`, `MDTM`, `DELE` and the like) or the end of a transfer reaches the control loop as they are handled. The
+  session hung for good then: their handlers sent their outcome to the control loop through its one-slot channel
+  from inside the loop, which waited for room only the loop itself could make.
 
 ### libunftp 0.25.1
 
