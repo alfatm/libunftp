@@ -314,8 +314,9 @@ fn fs_put_at_an_offset_through_a_symlink_leaves_the_target_whole() {
 
     let link_len = rt.block_on(fs.metadata(&user, "/link.txt")).unwrap().len();
     assert!(link_len < content.len() as u64, "the link's own length is shorter than its target");
-    let appended = rt.block_on(fs.put(&user, b"more".as_ref(), "/link.txt", link_len));
-    assert_eq!(appended.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    let refused = rt.block_on(fs.put(&user, b"more".as_ref(), "/link.txt", link_len)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(refused.reply_text(), Some("Cannot write at an offset through a symbolic link"));
     assert_eq!(std::fs::read_to_string(root.path().join("target.txt")).unwrap(), content);
 
     let target_len = rt.block_on(fs.metadata(&user, "/target.txt")).unwrap().len();
