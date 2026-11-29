@@ -668,7 +668,8 @@ async fn failed_tls_handshake_on_the_data_connection_gets_425() {
 }
 
 // STOU stores a new file under a name the server picks, so a REST before it has nothing to resume, and
-// the upload is written from offset 0. STOR after the same REST is handed the offset.
+// the upload is written from offset 0. STOR after the same REST is handed the offset, and a STOR after the
+// STOU is not: STOU consumed it.
 #[tokio::test(flavor = "current_thread")]
 async fn stou_after_rest_is_written_from_the_start() {
     initialize().await;
@@ -696,6 +697,18 @@ async fn stou_after_rest_is_written_from_the_start() {
     data.shutdown().await.unwrap();
     assert_eq!(client.reply().await, "226 File successfully written");
     assert_eq!(PUT_AT.lock().unwrap().get(&name), Some(&0), "STOU must not resume at the REST offset");
+
+    let addr = client.pasv().await;
+    client.command("STOR after-stou.txt", "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"plain").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(client.reply().await, "226 File successfully written");
+    assert_eq!(
+        PUT_AT.lock().unwrap().get("after-stou.txt"),
+        Some(&0),
+        "STOU consumes the REST offset, so the STOR after it starts at 0"
+    );
 
     finalize().await;
 }
