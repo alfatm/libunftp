@@ -90,6 +90,8 @@ struct Probe {
 lazy_static! {
     static ref CONSUMERS: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
     static ref PROBES: std::sync::Mutex<HashMap<String, Probe>> = std::sync::Mutex::new(HashMap::new());
+    /// The `start_pos` of the last `put` to each file name.
+    static ref PUT_AT: std::sync::Mutex<HashMap<String, u64>> = std::sync::Mutex::new(HashMap::new());
 }
 
 #[derive(Debug)]
@@ -215,9 +217,10 @@ impl StorageBackend<DefaultUser> for TestStorage {
         _user: &DefaultUser,
         mut input: R,
         path: P,
-        _start_pos: u64,
+        start_pos: u64,
     ) -> Result<u64> {
         let name = file_name(path.as_ref());
+        PUT_AT.lock().unwrap().insert(name.clone(), start_pos);
         if name.starts_with(REFUSED) {
             return Err(Error::from(ErrorKind::PermissionDenied));
         }
@@ -660,6 +663,39 @@ async fn failed_tls_handshake_on_the_data_connection_gets_425() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tls_pasv_connect(addr).await).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+
+    finalize().await;
+}
+
+// STOU stores a new file under a name the server picks, so a REST before it has nothing to resume, and
+// the upload is written from offset 0. STOR after the same REST is handed the offset.
+#[tokio::test(flavor = "current_thread")]
+async fn stou_after_rest_is_written_from_the_start() {
+    initialize().await;
+    let mut client = Client::login().await;
+
+    let addr = client.pasv().await;
+    client.command("REST 5", "350 Restarting at 5. Now send STORE or RETRIEVE.").await;
+    client.command("STOR restarted.txt", "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"rest").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(client.reply().await, "226 File successfully written");
+    assert_eq!(PUT_AT.lock().unwrap().get("restarted.txt"), Some(&5));
+
+    let addr = client.pasv().await;
+    client.command("REST 5", "350 Restarting at 5. Now send STORE or RETRIEVE.").await;
+    client.send("STOU").await;
+    let reply = client.reply().await;
+    let name = reply
+        .strip_prefix("150 ")
+        .unwrap_or_else(|| panic!("unexpected reply to STOU {reply:?}"))
+        .to_owned();
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"unique").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(client.reply().await, "226 File successfully written");
+    assert_eq!(PUT_AT.lock().unwrap().get(&name), Some(&0), "STOU must not resume at the REST offset");
 
     finalize().await;
 }

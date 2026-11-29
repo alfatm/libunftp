@@ -28,9 +28,9 @@ where
     #[tracing_attributes::instrument]
     async fn handle(&self, args: CommandContext<Storager, User>) -> Result<Reply, ControlChanError> {
         let mut session = args.session.lock().await;
-        // A REST offset applies to the transfer command right after it (RFC 959, section 4.1.3), so this
-        // command consumes it, whether or not the transfer then starts.
-        let start_pos = std::mem::take(&mut session.start_pos);
+        // STOU writes a new file, so a REST offset right before it has no effect. It is consumed all the same:
+        // it applies to the transfer command right after it (RFC 959, section 4.1.3).
+        session.start_pos = 0;
         let uuid: String = Uuid::new_v4().to_string();
         let filename: &Path = std::path::Path::new(&uuid);
         let path: String = session.cwd.join(filename).to_string_lossy().to_string();
@@ -39,7 +39,7 @@ where
             Some(tx) => {
                 // Queued before the next command is read, so that the data channel gets it before an ABOR
                 // that follows it.
-                let sent = tx.try_send(DataChanCmd::Stor { path, start_pos });
+                let sent = tx.try_send(DataChanCmd::Stor { path, start_pos: 0 });
                 if let Err(err) = sent {
                     slog::warn!(logger, "STOU: could not send Stor command over data channel. {}", err);
                     return Ok(Reply::new(ReplyCode::CantOpenDataConnection, "No data connection established"));
