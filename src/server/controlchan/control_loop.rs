@@ -491,7 +491,11 @@ where
                 }
                 Some(Err(e)) => {
                     let (reply, close_connection) = handle_control_channel_error(logger.clone(), e);
-                    let result = reply_sink.send(reply).await;
+                    // Replies owed to earlier commands, such as the 425 of a transfer whose data
+                    // connection never opened, keep their place ahead of this one.
+                    let replies_first = std::mem::take(&mut shared_session.lock().await.replies_first);
+                    let replies = replies_first.into_iter().chain(std::iter::once(reply));
+                    let result = reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await;
                     if result.is_err() {
                         slog::warn!(logger, "Could not send error reply to client");
                         return;
