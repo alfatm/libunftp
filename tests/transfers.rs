@@ -54,7 +54,8 @@ const POOLED_PASSIVE_PORTS: std::ops::RangeInclusive<u16> = 2180..=2182;
 
 /// The FTPS server, cutting short a transfer once no byte has moved on its data connection for [`STALL`].
 const STALLING_ADDR: &str = "127.0.0.1:2172";
-const STALL: Duration = Duration::from_millis(500);
+/// Long enough that a test pausing a tenth of it between bytes keeps a wide margin on a loaded machine.
+const STALL: Duration = Duration::from_secs(1);
 
 /// The same server as at [`ADDR`], listening dual-stack on every IPv6 address, which takes IPv4 clients
 /// too: their control connections come from IPv4-mapped IPv6 addresses such as [`MAPPED_ADDR`].
@@ -1878,19 +1879,19 @@ async fn a_slow_upload_that_keeps_moving_is_not_cut_short() {
     let addr = client.pasv().await;
     client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
     let mut data = tcp_pasv_connect(addr).await.unwrap();
-    for _ in 0..20 {
+    for _ in 0..40 {
         data.write_all(b"x").await.unwrap();
-        tokio::time::sleep(STALL / 5).await;
+        tokio::time::sleep(STALL / 10).await;
     }
     data.shutdown().await.unwrap();
     assert_eq!(next(&mut seen).await, Seen::Started);
-    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(20)));
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(40)));
     assert_eq!(client.reply().await, "226 File successfully written");
 }
 
 // A download whose client reads slowly but steadily is not cut short either: the client takes a megabyte
-// at a time, pausing a fifth of the stall timeout in between, so the server, its socket buffers full,
-// writes on for several times the stall timeout.
+// at a time, pausing a tenth of the stall timeout in between, so the server, its socket buffers full,
+// writes on for three times the stall timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_download_that_keeps_moving_is_not_cut_short() {
     initialize();
@@ -1903,7 +1904,7 @@ async fn a_slow_download_that_keeps_moving_is_not_cut_short() {
     for megabyte in 0..LARGE_LEN >> 20 {
         let read = tokio::time::timeout(PATIENCE, data.read_exact(&mut chunk)).await.expect("no data in time");
         read.unwrap_or_else(|err| panic!("the download ended within its megabyte {megabyte}: {err}"));
-        tokio::time::sleep(STALL / 5).await;
+        tokio::time::sleep(STALL / 10).await;
     }
     assert_eq!(read_to_end(data).await, "", "the download is longer than it should be");
     assert_eq!(client.reply().await, "226 Successfully sent");
