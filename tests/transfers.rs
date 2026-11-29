@@ -202,7 +202,8 @@ impl ReportCancel {
 impl Drop for ReportCancel {
     fn drop(&mut self) {
         // A test that has ended no longer listens, and a panic here could come while one unwinds.
-        if let Some(seen) = self.0.take() {
+        let seen = self.0.take();
+        if let Some(seen) = seen {
             let _ = seen.send(Seen::Cancelled);
         }
     }
