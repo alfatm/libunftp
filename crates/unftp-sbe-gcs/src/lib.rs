@@ -157,11 +157,16 @@ impl<User: UserDetail> StorageBackend<User> for CloudStorage {
         self.gcs.get(path, start_pos).await
     }
 
-    async fn put<P, B>(&self, _user: &User, reader: B, path: P, _start_pos: u64) -> Result<u64, Error>
+    async fn put<P, B>(&self, _user: &User, reader: B, path: P, start_pos: u64) -> Result<u64, Error>
     where
         P: AsRef<Path> + Send + Debug,
         B: tokio::io::AsyncRead + Send + Sync + Unpin + 'static,
     {
+        // An upload replaces the whole object, so one meant to land at an offset (APPE to an object
+        // that has bytes; REST is not advertised) would leave the object holding only the new bytes.
+        if start_pos > 0 {
+            return Err(Error::from(ErrorKind::CommandNotImplemented).with_reply_text("Cannot write at an offset into a Google Cloud Storage object"));
+        }
         let item = self.gcs.upload(path, reader).await?;
 
         Ok(item.to_metadata()?.len())
@@ -219,5 +224,24 @@ impl<User: UserDetail> StorageBackend<User> for CloudStorage {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unftp_core::auth::DefaultUser;
+
+    // An upload replaces the whole object, so APPE, which passes the object's length as the offset, would
+    // leave only the appended bytes. A write at an offset is refused before any request is made; the API
+    // base points at a closed port, so a request would fail with another kind.
+    #[tokio::test]
+    async fn put_at_an_offset_is_refused() {
+        let storage = CloudStorage::with_api_base("http://127.0.0.1:1", "bucket", PathBuf::new(), AuthMethod::None);
+
+        let refused = storage.put(&DefaultUser, b"appended".as_ref(), "kept.txt", 4).await.unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::CommandNotImplemented);
+        assert_eq!(refused.reply_text(), Some("Cannot write at an offset into a Google Cloud Storage object"));
     }
 }

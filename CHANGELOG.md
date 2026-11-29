@@ -24,6 +24,9 @@
 - unftp-sbe-fs: Refuse `APPE` and a `REST` upload through a symbolic link with `550`. The offset
   came from the link's own length, so the write cut the target file down to that length. A `STOR`
   through a link still writes its target.
+- unftp-sbe-gcs: Refuse `APPE` to an object that has bytes with `502 Cannot write at an offset into
+  a Google Cloud Storage object`. An upload replaces the whole object, so the object was left
+  holding only the appended bytes.
 - libunftp: `STOU` after `REST` writes its new file from offset 0. It passed the `REST` offset to the
   backend, which wrote the upload at that offset into a new, zero-filled file.
 
