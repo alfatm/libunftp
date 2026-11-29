@@ -5,7 +5,7 @@ use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::metrics;
 use crate::server::chancomms::{self, DataChanCmd, QueuedCommand, TransferHandle};
 use crate::server::controlchan::Reply;
-use crate::server::datachan::AbortedBackendCalls;
+use crate::server::datachan::{AbortedBackendCalls, DataTimeouts};
 use crate::server::failed_logins::FailedLoginsCache;
 use crate::server::switchboard::SocketAddrPair;
 use crate::server::switchboard::SwitchboardKey;
@@ -82,6 +82,9 @@ where
     // The id of that data connection, so that a connection the client opens late to a passive port it
     // has since replaced is not taken for it.
     pub data_conn_id: u64,
+    // How long a passive data port waits for the client and how long a data connection's TLS handshake
+    // may take.
+    pub(crate) data_timeouts: DataTimeouts,
     // The transfer command handed to a data connection and not yet answered with its final reply.
     pub transfer: Option<TransferHandle>,
     // The id of the last transfer handed to a data connection.
@@ -146,6 +149,7 @@ where
             data_cmd_tx: None,
             data_cmd_rx: None,
             data_conn_id: 0,
+            data_timeouts: DataTimeouts::default(),
             transfer: None,
             last_transfer_id: 0,
             replies_first: Vec::new(),
@@ -189,6 +193,11 @@ where
 
     pub fn control_msg_tx(mut self, sender: Sender<ControlChanMsg>) -> Self {
         self.control_msg_tx = Some(sender);
+        self
+    }
+
+    pub(crate) fn data_timeouts(mut self, timeouts: DataTimeouts) -> Self {
+        self.data_timeouts = timeouts;
         self
     }
 

@@ -9,6 +9,7 @@ use crate::{
 };
 
 use crate::server::chancomms::{AbortSubscription, DataChanCmd, QueuedCommand};
+use crate::server::ftpserver::options::{DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT, DEFAULT_PASSIVE_ACCEPT_TIMEOUT};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -23,6 +24,24 @@ use crate::metrics;
 // TODO: Use configured timeout
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How long opening a data connection may take, as the server is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DataTimeouts {
+    /// How long a passive data port waits for the client to connect.
+    pub passive_accept: Duration,
+    /// How long the TLS handshake on a data connection secured with `PROT P` may take.
+    pub tls_handshake: Duration,
+}
+
+impl Default for DataTimeouts {
+    fn default() -> Self {
+        DataTimeouts {
+            passive_accept: DEFAULT_PASSIVE_ACCEPT_TIMEOUT,
+            tls_handshake: DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DataCommandExecutor<Storage, User>
 where
@@ -36,6 +55,7 @@ where
     pub storage: Arc<Storage>,
     pub cwd: PathBuf,
     pub ftps_mode: FtpsConfig,
+    pub tls_handshake_timeout: Duration,
     pub logger: slog::Logger,
     pub aborted_calls: AbortedBackendCalls,
 }
@@ -366,8 +386,8 @@ impl Drop for CancelAbortedCallOnExit {
 /// `None` at once: the backend's next write fails, and the backend ends in that task without the
 /// client waiting for it, as a backend may hold on to a download without writing to it. The task is
 /// kept in `aborted_calls`, so that the next transfer waits for it, or cancels it, before calling the
-/// backend. An ABOR that arrived before, such as during the data connection's TLS handshake, closes the
-/// data connection and returns `None` without starting `send`.
+/// backend. An ABOR that arrived before, such as one that came as the data connection's TLS handshake
+/// ended, closes the data connection and returns `None` without starting `send`.
 async fn until_sent_or_aborted<F>(
     send: F,
     closer: DataConnectionCloser,
@@ -472,6 +492,42 @@ fn data_connection_failed(logger: &slog::Logger, command: &str, err: std::io::Er
     ControlChanMsg::CommandChannelReply(Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection"))
 }
 
+/// Runs the server side of the TLS handshake on a data connection. A handshake that does not end within
+/// `timeout` fails with [`std::io::ErrorKind::TimedOut`], so that a client that connects and never
+/// completes it gets its 425 rather than a 150 that nothing follows. Returns `None` once ABOR arrives,
+/// which a client that aborts the transfer may send without ever ending the handshake, so that the
+/// transfer is answered with 426 at once.
+async fn tls_handshake(
+    socket: TcpStream,
+    acceptor: TlsAcceptor,
+    timeout: Duration,
+    abort: &mut AbortSubscription,
+) -> std::io::Result<Option<tokio_rustls::server::TlsStream<TcpStream>>> {
+    tokio::select! {
+        // An ABOR that has already arrived aborts the transfer without a handshake.
+        biased;
+        () = abort.requested() => Ok(None),
+        accepted = tokio::time::timeout(timeout, acceptor.accept(socket)) => match accepted {
+            Ok(tls_stream) => tls_stream.map(Some),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the TLS handshake did not end within {}", HumanDuration(timeout)),
+            )),
+        },
+    }
+}
+
+/// The answer to a transfer that ABOR aborted during its data connection's TLS handshake.
+fn aborted_during_handshake(logger: &slog::Logger, command: &str, path: &std::path::Path) -> ControlChanMsg {
+    slog::info!(
+        logger,
+        "{} {:?} aborted by the client during the data connection's TLS handshake",
+        command,
+        path
+    );
+    ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
+}
+
 /// Waits on a data connection for its transfer command, up to [`COMMAND_TIMEOUT`]. Gives up as soon as
 /// no command can come any more: the channel closes once the client has set up another data
 /// connection, or has sent ABOR, before sending one.
@@ -531,9 +587,15 @@ where
     #[tracing_attributes::instrument]
     async fn exec_retr(self, path: String, start_pos: u64, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.cwd.join(path);
-        let output = Self::writer(self.socket, self.ftps_mode, "retr").await;
+        let output = Self::writer(self.socket, self.ftps_mode, "retr", self.tls_handshake_timeout, abort).await;
         let output = match output {
-            Ok(output) => output,
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                if start_pos == 0 {
+                    metrics::inc_transferred("retr", "client-interrupted");
+                }
+                return aborted_during_handshake(&self.logger, "RETR", &path);
+            }
             Err(err) => return data_connection_failed(&self.logger, "RETR", err),
         };
 
@@ -623,9 +685,15 @@ where
     async fn exec_stor(self, path: String, start_pos: u64, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.cwd.join(path);
 
-        let input = Self::reader(self.socket, self.ftps_mode, "stor").await;
+        let input = Self::reader(self.socket, self.ftps_mode, "stor", self.tls_handshake_timeout, abort).await;
         let input = match input {
-            Ok(input) => input,
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                if start_pos == 0 {
+                    metrics::inc_transferred("stor", "client-interrupted");
+                }
+                return aborted_during_handshake(&self.logger, "STOR", &path);
+            }
             Err(err) => return data_connection_failed(&self.logger, "STOR", err),
         };
         let start_time = Instant::now();
@@ -703,9 +771,13 @@ where
             }
         };
 
-        let input = Self::reader(self.socket, self.ftps_mode, "appe").await;
+        let input = Self::reader(self.socket, self.ftps_mode, "appe", self.tls_handshake_timeout, abort).await;
         let input = match input {
-            Ok(input) => input,
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                metrics::inc_transferred("appe", "client-interrupted");
+                return aborted_during_handshake(&self.logger, "APPE", &path);
+            }
             Err(err) => return data_connection_failed(&self.logger, "APPE", err),
         };
         let start_time = Instant::now();
@@ -761,9 +833,13 @@ where
     #[tracing_attributes::instrument]
     async fn exec_list_variant(self, path: Option<String>, command: ListCommand, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.resolve_path(path);
-        let output = Self::writer(self.socket, self.ftps_mode.clone(), command.as_lower_str()).await;
+        let output = Self::writer(self.socket, self.ftps_mode.clone(), command.as_lower_str(), self.tls_handshake_timeout, abort).await;
         let output = match output {
-            Ok(output) => output,
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                metrics::inc_transferred(command.as_lower_str(), "client-interrupted");
+                return aborted_during_handshake(&self.logger, command.as_str(), &path);
+            }
             Err(err) => return data_connection_failed(&self.logger, command.as_str(), err),
         };
 
@@ -848,9 +924,13 @@ where
     #[tracing_attributes::instrument]
     async fn exec_mlsd(self, path: Option<String>, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.resolve_path(path);
-        let output = Self::writer(self.socket, self.ftps_mode.clone(), "mlsd").await;
+        let output = Self::writer(self.socket, self.ftps_mode.clone(), "mlsd", self.tls_handshake_timeout, abort).await;
         let output = match output {
-            Ok(output) => output,
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                metrics::inc_transferred("mlsd", "client-interrupted");
+                return aborted_during_handshake(&self.logger, "MLSD", &path);
+            }
             Err(err) => return data_connection_failed(&self.logger, "MLSD", err),
         };
 
@@ -941,30 +1021,42 @@ where
         }
     }
 
-    /// The data connection to send to, once the TLS handshake on it, if any, has succeeded.
+    /// The data connection to send to, once the TLS handshake on it, if any, has succeeded within
+    /// `handshake_timeout`. `None` if ABOR arrived first.
     #[tracing_attributes::instrument]
-    async fn writer(socket: TcpStream, ftps_mode: FtpsConfig, command: &'static str) -> std::io::Result<Box<dyn AsyncWrite + Send + Unpin + Sync>> {
+    async fn writer(
+        socket: TcpStream,
+        ftps_mode: FtpsConfig,
+        command: &'static str,
+        handshake_timeout: Duration,
+        abort: &mut AbortSubscription,
+    ) -> std::io::Result<Option<DataWriter>> {
         match ftps_mode {
-            FtpsConfig::Off => Ok(Box::new(MeasuringWriter::new(socket, command))),
+            FtpsConfig::Off => Ok(Some(Box::new(MeasuringWriter::new(socket, command)))),
             FtpsConfig::Building { .. } => panic!("Illegal state"),
             FtpsConfig::On { tls_config } => {
-                let acceptor: TlsAcceptor = tls_config.into();
-                let tls_stream = acceptor.accept(socket).await?;
-                Ok(Box::new(MeasuringWriter::new(tls_stream, command)))
+                let tls_stream = tls_handshake(socket, tls_config.into(), handshake_timeout, abort).await?;
+                Ok(tls_stream.map(|tls_stream| Box::new(MeasuringWriter::new(tls_stream, command)) as DataWriter))
             }
         }
     }
 
-    /// The data connection to receive from, once the TLS handshake on it, if any, has succeeded.
+    /// The data connection to receive from, once the TLS handshake on it, if any, has succeeded within
+    /// `handshake_timeout`. `None` if ABOR arrived first.
     #[tracing_attributes::instrument]
-    async fn reader(socket: TcpStream, ftps_mode: FtpsConfig, command: &'static str) -> std::io::Result<Box<dyn AsyncRead + Send + Unpin + Sync>> {
+    async fn reader(
+        socket: TcpStream,
+        ftps_mode: FtpsConfig,
+        command: &'static str,
+        handshake_timeout: Duration,
+        abort: &mut AbortSubscription,
+    ) -> std::io::Result<Option<Box<dyn AsyncRead + Send + Unpin + Sync>>> {
         match ftps_mode {
-            FtpsConfig::Off => Ok(Box::new(MeasuringReader::new(socket, command))),
+            FtpsConfig::Off => Ok(Some(Box::new(MeasuringReader::new(socket, command)))),
             FtpsConfig::Building { .. } => panic!("Illegal state"),
             FtpsConfig::On { tls_config } => {
-                let acceptor: TlsAcceptor = tls_config.into();
-                let tls_stream = acceptor.accept(socket).await?;
-                Ok(Box::new(MeasuringReader::new(tls_stream, command)))
+                let tls_stream = tls_handshake(socket, tls_config.into(), handshake_timeout, abort).await?;
+                Ok(tls_stream.map(|tls_stream| Box::new(MeasuringReader::new(tls_stream, command)) as Box<dyn AsyncRead + Send + Unpin + Sync>))
             }
         }
     }
@@ -1067,6 +1159,7 @@ where
             storage: Arc::clone(&session.storage),
             cwd: session.cwd.clone(),
             ftps_mode,
+            tls_handshake_timeout: session.data_timeouts.tls_handshake,
             logger,
             aborted_calls: session.aborted_calls.clone(),
         };

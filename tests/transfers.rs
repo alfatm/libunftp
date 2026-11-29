@@ -42,6 +42,11 @@ const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.p
 /// The same server, closing a control connection idle for a second.
 const IMPATIENT_ADDR: &str = "127.0.0.1:2159";
 
+/// The FTPS server, waiting only [`HASTE`] for a client to connect to a passive port and for it to end
+/// the TLS handshake on a data connection.
+const HASTY_ADDR: &str = "127.0.0.1:2162";
+const HASTE: Duration = Duration::from_millis(500);
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -429,7 +434,7 @@ impl StorageBackend<DefaultUser> for TestStorage {
     }
 }
 
-async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_timeout: Option<u64>) {
+async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_timeout: Option<u64>, data_timeouts: Option<Duration>) {
     let mut builder = ServerBuilder::new(Box::new(|| TestStorage))
         .authenticator(Arc::new(TestAuthenticator {}))
         .greeting("Welcome test")
@@ -439,6 +444,9 @@ async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_time
     }
     if let Some(secs) = idle_session_timeout {
         builder = builder.idle_session_timeout(secs);
+    }
+    if let Some(timeout) = data_timeouts {
+        builder = builder.passive_accept_timeout(timeout).ftps_data_handshake_timeout(timeout);
     }
     let server = builder.build().unwrap();
     server.listen(addr).await.unwrap();
@@ -453,9 +461,10 @@ fn initialize() {
         std::thread::spawn(move || {
             runtime.block_on(async {
                 tokio::join!(
-                    run_with_test_storage(ADDR, false, None),
-                    run_with_test_storage(FTPS_ADDR, true, None),
-                    run_with_test_storage(IMPATIENT_ADDR, false, Some(1)),
+                    run_with_test_storage(ADDR, false, None, None),
+                    run_with_test_storage(FTPS_ADDR, true, None, None),
+                    run_with_test_storage(IMPATIENT_ADDR, false, Some(1), None),
+                    run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
                 );
             })
         });
@@ -1355,13 +1364,38 @@ async fn failed_tls_handshake_on_the_data_connection_gets_425() {
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
-// ABOR read while the data connection's TLS handshake is in progress aborts the download before it
-// starts: once the handshake is done, the download gets 426 and the ABOR 226, and the backend never sees
-// it. The client holds its last handshake message until the server has counted the ABOR, which the reply
-// to the STAT behind it shows. The download after it settles any backend call the aborted one left, so
-// the backend has seen the aborted download by then if it was started at all.
+// A data connection whose client never starts the TLS handshake cannot carry the transfer either: once the
+// handshake's timeout runs out, the transfer gets 425, as one whose handshake fails, rather than a 150 that
+// nothing follows. The session keeps working.
 #[tokio::test(flavor = "multi_thread")]
-async fn abor_during_the_data_connections_tls_handshake_starts_no_backend_call() {
+async fn a_tls_handshake_that_does_not_end_in_time_gets_425() {
+    initialize();
+    let mut client = Client::login_to(HASTY_ADDR).await;
+    client.command("PBSZ 0", "200 OK").await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    let name = format!("{HELD}-download-handshake-timeout.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let silent = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+    assert_eq!(read_to_end(silent).await, "", "the data connection is closed");
+    assert!(untouched(&name), "the backend saw a download whose data connection never opened");
+
+    let addr = client.pasv().await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(tls_pasv_connect(addr).await).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// ABOR read while the data connection's TLS handshake is in progress aborts the download before it
+// starts: the download gets 426 and the ABOR 226 at once (RFC 959, section 4.1.3), without waiting for
+// the handshake, and the backend never sees it. The client holds its last handshake message until it has
+// both replies, which come long before the handshake's timeout. The download after it settles any backend
+// call the aborted one left, so the backend has seen the aborted download by then if it was started at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_during_the_data_connections_tls_handshake_is_answered_at_once() {
     initialize();
     let mut client = Client::login_to(FTPS_ADDR).await;
     client.command("PBSZ 0", "200 OK").await;
@@ -1384,11 +1418,10 @@ async fn abor_during_the_data_connections_tls_handshake_starts_no_backend_call()
         .expect("the server did not answer the hello in time")
         .unwrap();
     client.send("ABOR").await;
-    client.stat().await;
-    release.send(()).unwrap();
     assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
-    // The handshake may well have ended in a closed connection: the server closes it on ABOR.
+    release.send(()).unwrap();
+    // The handshake ends in a closed connection: the server closed it on ABOR.
     let _ = tokio::time::timeout(PATIENCE, handshake).await.expect("the handshake did not end in time");
 
     let addr = client.pasv().await;

@@ -25,6 +25,11 @@ pub(crate) const DEFAULT_PASSIVE_HOST: PassiveHost = PassiveHost::FromConnection
 pub(crate) const DEFAULT_PASSIVE_PORTS: RangeInclusive<u16> = 49152..=65535;
 pub(crate) const DEFAULT_FTPS_REQUIRE: FtpsRequired = FtpsRequired::None;
 pub(crate) const DEFAULT_FTPS_TRUST_STORE: &str = "./trusted.pem";
+pub(crate) const DEFAULT_PASSIVE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+// A TLS handshake takes two round trips, well under a second on most links. 15 seconds leave room for a
+// slow or lossy one, where a lost packet costs a retransmission timeout of a second or more, and give a
+// client that never ends the handshake its 425 as soon as one that never connects gets it.
+pub(crate) const DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A helper trait to customize how the server binds to ports
 #[async_trait]

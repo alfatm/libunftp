@@ -22,7 +22,7 @@ use crate::{
             middleware::ControlChanMiddleware,
             notify::EventDispatcherMiddleware,
         },
-        datachan::{CancelAbortedCallOnExit, abor_reply, transfer_aborted_reply},
+        datachan::{CancelAbortedCallOnExit, DataTimeouts, abor_reply, transfer_aborted_reply},
         failed_logins::FailedLoginsCache,
         ftpserver::options::{FtpsRequired, PassiveHost, SiteCommandHandler, SiteMd5},
         session::SharedSession,
@@ -155,6 +155,7 @@ where
     pub ftps_config: FtpsConfig,
     pub collect_metrics: bool,
     pub idle_session_timeout: Duration,
+    pub data_timeouts: DataTimeouts,
     pub logger: slog::Logger,
     pub ftps_required_control_chan: FtpsRequired,
     pub ftps_required_data_chan: FtpsRequired,
@@ -191,6 +192,7 @@ where
         ftps_required_data_chan,
         collect_metrics,
         idle_session_timeout,
+        data_timeouts,
         logger,
         site_md5: sitemd5,
         site_handlers,
@@ -210,6 +212,7 @@ where
         .ftps(ftps_config.clone())
         .metrics(collect_metrics)
         .control_msg_tx(control_msg_tx.clone())
+        .data_timeouts(data_timeouts)
         .control_connection(control_connection)
         .failed_logins(failed_logins);
     if let Some(b) = binder.lock().unwrap().take() {

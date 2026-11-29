@@ -16,6 +16,7 @@ use crate::auth::anonymous::AnonymousAuthenticator;
 use crate::notification::{DataListener, PresenceListener, nop::NopListener};
 use crate::options::ActivePassiveMode;
 use crate::options::{FailedLoginsPolicy, FtpsClientAuth, TlsFlags};
+use crate::server::datachan::DataTimeouts;
 use crate::server::shutdown::Notifier;
 use crate::server::switchboard::Switchboard;
 use crate::server::tls;
@@ -72,6 +73,7 @@ where
     ftps_required_control_chan: FtpsRequired,
     ftps_required_data_chan: FtpsRequired,
     idle_session_timeout: std::time::Duration,
+    data_timeouts: DataTimeouts,
     listener_mode: ListenerMode,
     logger: slog::Logger,
     site_md5: SiteMd5,
@@ -107,6 +109,7 @@ where
     ftps_client_auth: FtpsClientAuth,
     ftps_trust_store: PathBuf,
     idle_session_timeout: std::time::Duration,
+    data_timeouts: DataTimeouts,
     listener_mode: ListenerMode,
     logger: slog::Logger,
     site_md5: SiteMd5,
@@ -154,6 +157,7 @@ where
             ftps_mode: FtpsConfig::Off,
             collect_metrics: false,
             idle_session_timeout: Duration::from_secs(DEFAULT_IDLE_SESSION_TIMEOUT_SECS),
+            data_timeouts: DataTimeouts::default(),
             listener_mode: ListenerMode::Legacy,
             logger: slog::Logger::root(slog_stdlog::StdLog {}.fuse(), slog::o!()),
             ftps_required_control_chan: options::DEFAULT_FTPS_REQUIRE,
@@ -235,6 +239,7 @@ where
             ftps_client_auth: self.ftps_client_auth,
             ftps_trust_store: self.ftps_trust_store,
             idle_session_timeout: self.idle_session_timeout,
+            data_timeouts: self.data_timeouts,
             listener_mode: self.listener_mode,
             logger: self.logger,
             site_md5: self.site_md5,
@@ -289,6 +294,7 @@ where
             ftps_mode: FtpsConfig::Off,
             collect_metrics: false,
             idle_session_timeout: Duration::from_secs(DEFAULT_IDLE_SESSION_TIMEOUT_SECS),
+            data_timeouts: DataTimeouts::default(),
             listener_mode: ListenerMode::Legacy,
             logger: slog::Logger::root(slog_stdlog::StdLog {}.fuse(), slog::o!()),
             ftps_required_control_chan: options::DEFAULT_FTPS_REQUIRE,
@@ -378,6 +384,7 @@ where
             ftps_required_control_chan: self.ftps_required_control_chan,
             ftps_required_data_chan: self.ftps_required_data_chan,
             idle_session_timeout: self.idle_session_timeout,
+            data_timeouts: self.data_timeouts,
             listener_mode: self.listener_mode,
             logger: self.logger,
             site_md5: self.site_md5,
@@ -584,6 +591,48 @@ where
     /// ```
     pub fn idle_session_timeout(mut self, secs: u64) -> Self {
         self.idle_session_timeout = Duration::from_secs(secs);
+        self
+    }
+
+    /// Sets how long a passive data port, opened by `PASV` or `EPSV`, waits for the client to connect.
+    /// The default is 15 seconds. A connection the client opens to the port later is refused.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use libunftp::ServerBuilder;
+    /// use std::time::Duration;
+    /// use unftp_sbe_fs::Filesystem;
+    ///
+    /// let server = ServerBuilder::new(Box::new(|| Filesystem::new("/tmp").unwrap()))
+    ///     .passive_accept_timeout(Duration::from_secs(30))
+    ///     .build();
+    /// ```
+    pub fn passive_accept_timeout(mut self, timeout: Duration) -> Self {
+        self.data_timeouts.passive_accept = timeout;
+        self
+    }
+
+    /// Sets how long the TLS handshake on a data connection secured with `PROT P` may take. The default
+    /// is 15 seconds.
+    ///
+    /// A transfer whose data connection does not end its handshake in time is answered
+    /// `425 Can't open data connection`, as one whose handshake fails is. An `ABOR` sent during the
+    /// handshake is answered at once, without waiting for it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use libunftp::ServerBuilder;
+    /// use std::time::Duration;
+    /// use unftp_sbe_fs::Filesystem;
+    ///
+    /// let server = ServerBuilder::new(Box::new(|| Filesystem::new("/tmp").unwrap()))
+    ///     .ftps("server.certs", "server.key")
+    ///     .ftps_data_handshake_timeout(Duration::from_secs(30));
+    /// ```
+    pub fn ftps_data_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.data_timeouts.tls_handshake = timeout;
         self
     }
 
@@ -1107,6 +1156,7 @@ where
             greeting: server.greeting,
             help_text: server.help_text.clone(),
             idle_session_timeout: server.idle_session_timeout,
+            data_timeouts: server.data_timeouts,
             passive_ports: server.passive_ports.clone(),
             passive_host: server.passive_host.clone(),
             logger: server.logger.new(slog::o!()),
@@ -1146,6 +1196,7 @@ where
             .field("ftps_tls_flags", &self.ftps_tls_flags)
             .field("ftps_trust_store", &self.ftps_trust_store)
             .field("idle_session_timeout", &self.idle_session_timeout)
+            .field("data_timeouts", &self.data_timeouts)
             .field("listener_mode", &self.listener_mode)
             .field("failed_logins_policy", &self.failed_logins_policy)
             .finish()
@@ -1173,6 +1224,7 @@ where
             .field("ftps_required_control_chan", &self.ftps_required_control_chan)
             .field("ftps_required_data_chan", &self.ftps_required_data_chan)
             .field("idle_session_timeout", &self.idle_session_timeout)
+            .field("data_timeouts", &self.data_timeouts)
             .field("listener_mode", &self.listener_mode)
             .field("failed_logins_policy", &self.failed_logins_policy)
             .finish()

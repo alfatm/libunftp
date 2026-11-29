@@ -6,6 +6,7 @@ use crate::{
     auth::AuthenticationPipeline,
     options::{FtpsRequired, PassiveHost, SiteCommandHandler, SiteMd5},
     server::controlchan,
+    server::datachan::DataTimeouts,
     server::tls::FtpsConfig,
 };
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ where
     pub ftps_config: FtpsConfig,
     pub collect_metrics: bool,
     pub idle_session_timeout: Duration,
+    pub data_timeouts: DataTimeouts,
     pub logger: slog::Logger,
     pub ftps_required_control_chan: FtpsRequired,
     pub ftps_required_data_chan: FtpsRequired,
@@ -61,6 +63,7 @@ where
             greeting: server.greeting,
             help_text: server.help_text.clone(),
             idle_session_timeout: server.idle_session_timeout,
+            data_timeouts: server.data_timeouts,
             passive_ports: server.passive_ports.clone(),
             passive_host: server.passive_host.clone(),
             logger: server.logger.new(slog::o!()),

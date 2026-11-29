@@ -73,6 +73,14 @@
   (`SIZE`, `MDTM`, `DELE` and the like) or the end of a transfer reaches the control loop as they are handled. The
   session hung for good then: their handlers sent their outcome to the control loop through its one-slot channel
   from inside the loop, which waited for room only the loop itself could make.
+- libunftp: Add `ServerBuilder::passive_accept_timeout`, how long a passive data port waits for the client to
+  connect (15 seconds, as it was fixed before), and `ServerBuilder::ftps_data_handshake_timeout`, how long the TLS
+  handshake on a data connection may take (15 seconds).
+- libunftp: Answer a transfer whose data connection does not end its TLS handshake within
+  `ftps_data_handshake_timeout` with `425 Can't open data connection`. The handshake had no time limit, so a client
+  that connected and sent nothing left the transfer at its `150` for good, and the session never timed out.
+- libunftp: Answer `ABOR` during a data connection's TLS handshake at once, with `426` for the transfer and `226`;
+  they came only once the handshake ended. An upload aborted so no longer reaches the storage backend.
 
 ### libunftp 0.25.1
 
