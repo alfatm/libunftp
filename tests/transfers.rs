@@ -21,12 +21,12 @@ use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 use unftp_core::auth::DefaultUser;
 use unftp_core::storage::{Error, ErrorKind, FEATURE_RESTART, Fileinfo, Metadata, Result, StorageBackend};
@@ -88,7 +88,6 @@ struct Probe {
 }
 
 lazy_static! {
-    static ref CONSUMERS: Arc<Mutex<i32>> = Arc::new(Mutex::new(0));
     static ref PROBES: std::sync::Mutex<HashMap<String, Probe>> = std::sync::Mutex::new(HashMap::new());
     /// The `start_pos` of the last `put` to each file name.
     static ref PUT_AT: std::sync::Mutex<HashMap<String, u64>> = std::sync::Mutex::new(HashMap::new());
@@ -284,32 +283,18 @@ async fn run_with_test_storage(addr: &'static str, ftps: bool) {
     server.listen(addr).await.unwrap();
 }
 
-async fn initialize() {
-    let count = Arc::clone(&CONSUMERS);
-    let mut lock = count.lock().await;
-    *lock += 1;
-    if *lock == 1 {
-        tokio::spawn(run_with_test_storage(ADDR, false));
-        tokio::spawn(run_with_test_storage(FTPS_ADDR, true));
-    }
-    drop(lock);
-}
-
-async fn finalize() {
-    let count = Arc::clone(&CONSUMERS);
-    let mut lock = count.lock().await;
-    *lock -= 1;
-    drop(lock);
-    loop {
-        let lock = count.lock().await;
-        if *lock > 0 {
-            drop(lock);
-            tokio::time::sleep(Duration::new(1, 0)).await;
-        } else {
-            drop(lock);
-            break;
-        }
-    }
+/// Starts the servers once, on a multi-threaded runtime of their own, so that the server's tasks run in
+/// parallel whatever runtime the test that starts them uses, and outlive it.
+fn initialize() {
+    static SERVERS: Once = Once::new();
+    SERVERS.call_once(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        std::thread::spawn(move || {
+            runtime.block_on(async {
+                tokio::join!(run_with_test_storage(ADDR, false), run_with_test_storage(FTPS_ADDR, true));
+            })
+        });
+    });
 }
 
 /// A logged-in control connection that reads replies a line at a time.
@@ -387,7 +372,7 @@ async fn read_to_end(mut data: impl AsyncRead + Unpin) -> String {
 // to the next one.
 #[tokio::test(flavor = "current_thread")]
 async fn rest_offset_is_consumed_by_a_failed_transfer() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
 
     let addr = client.pasv().await;
@@ -402,15 +387,13 @@ async fn rest_offset_is_consumed_by_a_failed_transfer() {
     let content = read_to_end(tcp_pasv_connect(addr).await.unwrap()).await;
     assert_eq!(content, CONTENT, "RETR after a failed restarted STOR must start at offset 0");
     assert_eq!(client.reply().await, "226 Successfully sent");
-
-    finalize().await;
 }
 
 // A REST that follows a transfer command belongs to the next transfer, even when the data connection of
 // the first one opens only after the REST.
 #[tokio::test(flavor = "current_thread")]
 async fn rest_after_a_transfer_command_does_not_apply_to_it() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
 
     let addr = client.pasv().await;
@@ -425,8 +408,6 @@ async fn rest_after_a_transfer_command_does_not_apply_to_it() {
     let content = read_to_end(tcp_pasv_connect(addr).await.unwrap()).await;
     assert_eq!(content, &CONTENT[5..], "the REST applies to the transfer after it");
     assert_eq!(client.reply().await, "226 Successfully sent");
-
-    finalize().await;
 }
 
 // RFC 959 section 4.1.3: on ABOR while a transfer is in progress, "the server aborts the FTP service
@@ -436,7 +417,7 @@ async fn rest_after_a_transfer_command_does_not_apply_to_it() {
 // aborted upload into a finished one.
 #[tokio::test(flavor = "current_thread")]
 async fn abor_fails_the_upload_the_backend_is_reading() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
     let name = format!("{WATCHED}-aborted.txt");
     let (mut seen, _release) = probe(&name);
@@ -452,8 +433,6 @@ async fn abor_fails_the_upload_the_backend_is_reading() {
     assert_eq!(client.reply().await, "226 Closed data channel");
     assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
     assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
-
-    finalize().await;
 }
 
 // RFC 959 section 4.1.3: "If the FTP service command was already completed, the server will close the
@@ -461,7 +440,7 @@ async fn abor_fails_the_upload_the_backend_is_reading() {
 // end and is still committing when ABOR arrives is not aborted.
 #[tokio::test(flavor = "current_thread")]
 async fn abor_after_the_backend_read_the_whole_upload_keeps_it() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-finished.txt");
     let (mut seen, release) = probe(&name);
@@ -480,15 +459,13 @@ async fn abor_after_the_backend_read_the_whole_upload_keeps_it() {
     release.send(()).unwrap();
     assert_eq!(client.reply().await, "226 File successfully written");
     assert_eq!(client.reply().await, "226 Closed data channel");
-
-    finalize().await;
 }
 
 // ABOR during a download is answered after the download's own reply. The NOOP shows that the control
 // channel has handled the ABOR while the backend still holds the download.
 #[tokio::test(flavor = "current_thread")]
 async fn abor_during_retr_is_answered_after_the_transfer() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-download.txt");
     let (_seen, release) = probe(&name);
@@ -505,8 +482,6 @@ async fn abor_during_retr_is_answered_after_the_transfer() {
     read_to_end(data).await;
     assert_eq!(client.reply().await, "226 Successfully sent");
     assert_eq!(client.reply().await, "226 Closed data channel");
-
-    finalize().await;
 }
 
 // With no transfer in progress, ABOR gets a single 226: with no data connection, with one the client has
@@ -514,7 +489,7 @@ async fn abor_during_retr_is_answered_after_the_transfer() {
 // reply follows.
 #[tokio::test(flavor = "current_thread")]
 async fn abor_with_no_transfer_gets_a_single_226() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
 
     client.command("ABOR", "226 Data channel already closed").await;
@@ -537,15 +512,13 @@ async fn abor_with_no_transfer_gets_a_single_226() {
     client.send("ABOR").await;
     assert!(client.reply().await.starts_with("226 "));
     client.command("NOOP", "200 Successfully did nothing").await;
-
-    finalize().await;
 }
 
 // An ABOR sent while an earlier one still waits for the transfer is answered after the transfer too,
 // not right away.
 #[tokio::test(flavor = "current_thread")]
 async fn second_abor_during_retr_is_answered_after_the_transfer() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-download-twice.txt");
     let (_seen, release) = probe(&name);
@@ -565,15 +538,13 @@ async fn second_abor_during_retr_is_answered_after_the_transfer() {
     assert!(client.reply().await.starts_with("226 "));
     assert!(client.reply().await.starts_with("226 "));
     client.command("NOOP", "200 Successfully did nothing").await;
-
-    finalize().await;
 }
 
 // An ABOR right behind STOR reaches the data channel after the STOR, so it aborts the upload, and the 150
 // is followed by the 426 and the 226.
 #[tokio::test(flavor = "current_thread")]
 async fn abor_right_after_stor_aborts_it() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
     let name = format!("{WATCHED}-aborted-at-once.txt");
     let (mut seen, _release) = probe(&name);
@@ -586,8 +557,6 @@ async fn abor_right_after_stor_aborts_it() {
     assert_eq!(client.reply().await, "226 Closed data channel");
     assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
     drop(data);
-
-    finalize().await;
 }
 
 // APPE appends at the current size of the file, and starts a new file only when there is none. A
@@ -595,7 +564,7 @@ async fn abor_right_after_stor_aborts_it() {
 // the appended data alone.
 #[tokio::test(flavor = "current_thread")]
 async fn appe_fails_when_the_size_of_the_file_cannot_be_read() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
 
     let addr = client.pasv().await;
@@ -605,15 +574,13 @@ async fn appe_fails_when_the_size_of_the_file_cannot_be_read() {
     data.shutdown().await.unwrap();
     assert_eq!(client.reply().await, "550 Permission denied");
     drop(data);
-
-    finalize().await;
 }
 
 // A new data connection set up during a transfer would replace the channels to it, so that an ABOR could
 // no longer reach it. PASV, EPSV and PORT are refused until the transfer is done.
 #[tokio::test(flavor = "current_thread")]
 async fn no_new_data_connection_during_a_transfer() {
-    initialize().await;
+    initialize();
     let mut client = Client::login().await;
     let name = format!("{HELD}-download-busy.txt");
     let (_seen, release) = probe(&name);
@@ -636,8 +603,6 @@ async fn no_new_data_connection_during_a_transfer() {
     read_to_end(data).await;
     assert_eq!(client.reply().await, "226 Successfully sent");
     client.pasv().await;
-
-    finalize().await;
 }
 
 // A data connection whose TLS handshake fails cannot carry the transfer. RFC 959 section 5.4 lists 425
@@ -645,7 +610,7 @@ async fn no_new_data_connection_during_a_transfer() {
 // session keeps working, and its next data connection carries a transfer.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_tls_handshake_on_the_data_connection_gets_425() {
-    initialize().await;
+    initialize();
     let mut client = Client::login_to(FTPS_ADDR).await;
     client.command("PBSZ 0", "200 OK").await;
     client.command("PROT P", "200 PROT OK. Securing data channel").await;
@@ -663,8 +628,6 @@ async fn failed_tls_handshake_on_the_data_connection_gets_425() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tls_pasv_connect(addr).await).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
-
-    finalize().await;
 }
 
 // STOU stores a new file under a name the server picks, so a REST before it has nothing to resume, and
