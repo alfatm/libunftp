@@ -2,7 +2,7 @@
 
 use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::server::controlchan::{Reply, ReplyCode};
-use crate::server::session::SharedSession;
+use crate::server::session::{GaveUp, Session, SharedSession};
 use crate::{
     auth::UserDetail,
     storage::{Error, ErrorKind, Metadata, StorageBackend},
@@ -1075,6 +1075,32 @@ where
     }
 }
 
+/// Gives up on a data connection the client did not open in time, or opened from an address the session
+/// does not accept, as [`Session::give_up_data_connection`] does, and has the control loop write the 425
+/// of a transfer command that waited for it, unless the reply to a command the loop reads meanwhile
+/// writes it first. The control loop is told from a task of its own, so that the caller, which may hold
+/// the session or serve other sessions, does not wait for it. Tells if it gave up on anything.
+pub(crate) fn give_up_data_connection<Storage, User>(logger: &slog::Logger, session: &mut Session<Storage, User>, data_conn: Option<u64>) -> bool
+where
+    Storage: StorageBackend<User> + 'static,
+    Storage::Metadata: Metadata,
+    User: UserDetail + 'static,
+{
+    let gave_up = session.give_up_data_connection(data_conn);
+    if gave_up == GaveUp::QueuedTransfer
+        && let Some(control_msg_tx) = session.control_msg_tx.clone()
+    {
+        let logger = logger.clone();
+        tokio::spawn(async move {
+            let sent = control_msg_tx.send(ControlChanMsg::PendingReplies).await;
+            if sent.is_err() {
+                slog::debug!(logger, "The control loop ended before it could answer a transfer that got no data connection");
+            }
+        });
+    }
+    gave_up != GaveUp::Nothing
+}
+
 /// Starts processing for the data connection. This will spawn a new async task that will wait for
 /// a command from the control channel after which it will start to process the specified socket
 /// that is connected to the client.
@@ -1101,7 +1127,8 @@ where
             Ok(datachan_addr) => {
                 let controlchan_ip = session.source.ip();
                 if controlchan_ip != datachan_addr.ip() {
-                    if let Err(err) = socket.shutdown().await {
+                    let closed = socket.shutdown().await;
+                    if let Err(err) = closed {
                         slog::error!(
                             logger,
                             "Couldn't close datachannel for IP ({}) that does not match the IP({}) of the control channel: {:?}",
@@ -1117,11 +1144,16 @@ where
                             controlchan_ip
                         )
                     }
+                    // The port took this connection in place of the client's, which cannot connect to it
+                    // any more: a passive listener accepts one connection, and the switchboard forgets
+                    // the port once it has handed a connection over.
+                    give_up_data_connection(&logger, &mut session, data_conn);
                     return;
                 }
             }
             Err(err) => {
                 slog::error!(logger, "Couldn't determine data channel address: {:?}", err);
+                give_up_data_connection(&logger, &mut session, data_conn);
                 return;
             }
         }

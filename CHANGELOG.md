@@ -81,6 +81,13 @@
   that connected and sent nothing left the transfer at its `150` for good, and the session never timed out.
 - libunftp: Answer `ABOR` during a data connection's TLS handshake at once, with `426` for the transfer and `226`;
   they came only once the handshake ended. An upload aborted so no longer reaches the storage backend.
+- libunftp: Answer a transfer command with `425 Can't open data connection` after its `150` when the client does
+  not connect to the passive port within `passive_accept_timeout`, when accepting the connection fails, or when
+  the port's connection comes from another address than the control connection's and is refused. The transfer
+  got no final reply at all. A transfer command sent after the port's wait ran out, with no `PASV` or `EPSV`
+  before it, is answered `425` at once rather than with a `150` that nothing followed.
+- libunftp: In the pooled listener mode, a passive port waits `passive_accept_timeout` for the client too; it
+  waited for as long as the session lasted.
 
 ### libunftp 0.25.1
 

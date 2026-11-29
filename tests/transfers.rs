@@ -47,6 +47,11 @@ const IMPATIENT_ADDR: &str = "127.0.0.1:2159";
 const HASTY_ADDR: &str = "127.0.0.1:2162";
 const HASTE: Duration = Duration::from_millis(500);
 
+/// The same server as at [`HASTY_ADDR`], without FTPS, in pooled listener mode: its passive ports listen
+/// all the time, and the switchboard hands each connection to the session it belongs to.
+const POOLED_ADDR: &str = "127.0.0.1:2163";
+const POOLED_PASSIVE_PORTS: std::ops::RangeInclusive<u16> = 2180..=2182;
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -452,6 +457,18 @@ async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_time
     server.listen(addr).await.unwrap();
 }
 
+async fn run_pooled_with_test_storage(addr: &'static str) {
+    let server = ServerBuilder::new(Box::new(|| TestStorage))
+        .authenticator(Arc::new(TestAuthenticator {}))
+        .greeting("Welcome test")
+        .passive_ports(POOLED_PASSIVE_PORTS)
+        .pooled_listener_mode()
+        .passive_accept_timeout(HASTE)
+        .build()
+        .unwrap();
+    server.listen(addr).await.unwrap();
+}
+
 /// Starts the servers once, on a multi-threaded runtime of their own, so that the server's tasks run in
 /// parallel whatever runtime the test that starts them uses, and outlive it.
 fn initialize() {
@@ -465,6 +482,7 @@ fn initialize() {
                     run_with_test_storage(FTPS_ADDR, true, None, None),
                     run_with_test_storage(IMPATIENT_ADDR, false, Some(1), None),
                     run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
+                    run_pooled_with_test_storage(POOLED_ADDR),
                 );
             })
         });
@@ -1386,6 +1404,82 @@ async fn a_tls_handshake_that_does_not_end_in_time_gets_425() {
     let addr = client.pasv().await;
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tls_pasv_connect(addr).await).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A passive port the client does not connect to within the server's wait is closed, and the transfer
+// command waiting for it gets 425 "Can't open data connection" (RFC 959, section 5.4, lists it among the
+// replies that may follow the 150) rather than a 150 that nothing follows. The next transfer command,
+// with no PASV before it, finds no data connection and gets 425 at once. The backend sees neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_command_whose_data_connection_is_not_opened_in_time_gets_425() {
+    initialize();
+    let mut client = Client::login_to(HASTY_ADDR).await;
+    let name = format!("{HELD}-download-never-connected.txt");
+    let (_seen, _release) = probe(&name);
+
+    client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+    client.command(&format!("RETR {name}"), "425 No data connection established").await;
+    assert!(untouched(&name), "the backend saw a download whose data connection never opened");
+
+    let addr = client.pasv().await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A passive port whose wait ran out before any transfer command was sent for it is forgotten too: the
+// transfer command sent afterwards gets 425 at once, not a 150 for a port nothing listens on any more. The
+// test waits four times the server's wait before it sends the command; it fails rather than passes if the
+// server's wait has not run out by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_command_after_its_passive_port_timed_out_gets_425_at_once() {
+    initialize();
+    let mut client = Client::login_to(HASTY_ADDR).await;
+
+    client.pasv().await;
+    tokio::time::sleep(HASTE * 4).await;
+    client.command("RETR content.txt", "425 No data connection established").await;
+}
+
+// A data connection from another address than the control connection's is refused. It took the passive
+// port's one connection, so the client cannot open the data connection any more, and the transfer command
+// waiting for it gets 425 at once rather than nothing at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_whose_data_connection_comes_from_another_address_gets_425() {
+    initialize();
+    let mut client = Client::login().await;
+
+    let addr = client.pasv().await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let stranger = tokio::time::timeout(PATIENCE, socket.connect(addr))
+        .await
+        .expect("no connection in time")
+        .unwrap();
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+    assert_eq!(read_to_end(stranger).await, "", "the connection from another address is closed");
+}
+
+// In pooled listener mode the passive ports listen all the time, and the session gives up on the port it
+// was given once the server's wait runs out, as in the default mode: the transfer command waiting for it
+// gets 425, and a connection the client opens to the port later is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_passive_port_not_connected_to_in_time_gets_425() {
+    initialize();
+    let mut client = Client::login_to(POOLED_ADDR).await;
+
+    let addr = client.pasv().await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+    assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, "", "the late connection is closed");
+
+    let addr = client.pasv().await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 

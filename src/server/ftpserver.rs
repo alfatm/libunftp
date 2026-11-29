@@ -595,7 +595,12 @@ where
     }
 
     /// Sets how long a passive data port, opened by `PASV` or `EPSV`, waits for the client to connect.
-    /// The default is 15 seconds. A connection the client opens to the port later is refused.
+    /// The default is 15 seconds.
+    ///
+    /// Once the wait runs out, a transfer command sent for the port is answered
+    /// `425 Can't open data connection`, and one sent after that, with no `PASV` or `EPSV` before it, is
+    /// answered `425` at once. A connection the client opens to the port later is refused, or, in the
+    /// [pooled listener mode](Self::pooled_listener_mode), closed.
     ///
     /// # Example
     ///

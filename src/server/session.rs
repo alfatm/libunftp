@@ -4,7 +4,7 @@
 use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::metrics;
 use crate::server::chancomms::{self, DataChanCmd, QueuedCommand, TransferHandle};
-use crate::server::controlchan::Reply;
+use crate::server::controlchan::{Reply, ReplyCode};
 use crate::server::datachan::{AbortedBackendCalls, DataTimeouts};
 use crate::server::failed_logins::FailedLoginsCache;
 use crate::server::switchboard::SocketAddrPair;
@@ -263,6 +263,38 @@ where
         self.data_cmd_rx = None;
         true
     }
+
+    /// Gives up on the data connection `data_conn`, or on the session's last one if `None`, which the
+    /// client did not open in time or opened from an address the session does not accept, unless the
+    /// client has opened it or set up another one since. A transfer command waiting for it is cancelled
+    /// and owes its 425 (RFC 959, section 5.4, lists it among the replies that may follow the 150) in
+    /// `replies_first`. A transfer command sent later finds no data connection and is answered 425 at
+    /// once, rather than with a 150 that nothing follows.
+    pub(crate) fn give_up_data_connection(&mut self, data_conn: Option<u64>) -> GaveUp {
+        if data_conn.is_some_and(|id| id != self.data_conn_id) || self.data_cmd_rx.is_none() {
+            return GaveUp::Nothing;
+        }
+        let cancelled = self.cancel_queued_transfer();
+        self.data_cmd_tx = None;
+        self.data_cmd_rx = None;
+        if !cancelled {
+            return GaveUp::DataConnection;
+        }
+        self.replies_first
+            .push(Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection"));
+        GaveUp::QueuedTransfer
+    }
+}
+
+/// What [`Session::give_up_data_connection`] gave up on.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GaveUp {
+    /// Nothing: the client has opened the data connection, or set up another one, since.
+    Nothing,
+    /// The data connection, which no transfer command waited for.
+    DataConnection,
+    /// The data connection and the transfer command that waited for it, whose 425 is in `replies_first`.
+    QueuedTransfer,
 }
 
 impl<Storage, User> Drop for Session<Storage, User>
@@ -276,5 +308,89 @@ where
             // Decrease the sessions metrics gauge when the session goes out of scope.
             metrics::dec_session();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GaveUp, Session};
+    use crate::server::chancomms::DataChanCmd;
+    use crate::server::controlchan::{Reply, ReplyCode};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use unftp_core::auth::DefaultUser;
+    use unftp_sbe_fs::Filesystem;
+
+    type TestSession = Session<Filesystem, DefaultUser>;
+
+    fn session() -> TestSession {
+        Session::new(Arc::new(Filesystem::new(std::env::temp_dir()).unwrap()), "127.0.0.1:2121".parse().unwrap())
+    }
+
+    /// Sets up the data connection `id`, as PASV does.
+    fn set_up_data_connection(session: &mut TestSession, id: u64) {
+        let (tx, rx) = mpsc::channel(1);
+        session.data_cmd_tx = Some(tx);
+        session.data_cmd_rx = Some(rx);
+        session.data_conn_id = id;
+    }
+
+    /// Hands a RETR to the session's data connection, as RETR does.
+    fn queue_retr(session: &mut TestSession) {
+        let tx = session.data_cmd_tx.take().unwrap();
+        let command = DataChanCmd::Retr {
+            path: "file.txt".to_owned(),
+            start_pos: 0,
+        };
+        session.queue_transfer(&tx, command).unwrap();
+    }
+
+    // The wait for the data connection that a later PASV replaced runs out first. It must leave the
+    // transfer command waiting for the later data connection alone, and that one's own wait answers it.
+    #[test]
+    fn giving_up_a_replaced_data_connection_leaves_the_transfer_of_the_next_one_alone() {
+        let mut session = session();
+        set_up_data_connection(&mut session, 1);
+        set_up_data_connection(&mut session, 2);
+        queue_retr(&mut session);
+
+        assert_eq!(session.give_up_data_connection(Some(1)), GaveUp::Nothing);
+        assert!(session.queued_transfer_id().is_some(), "the transfer of the next data connection was cancelled");
+        assert!(session.data_cmd_rx.is_some(), "the next data connection was dropped");
+        assert!(session.replies_first.is_empty());
+
+        assert_eq!(session.give_up_data_connection(Some(2)), GaveUp::QueuedTransfer);
+        assert_eq!(session.queued_transfer_id(), None);
+        assert!(session.data_cmd_rx.is_none(), "a late connection would still find the transfer command");
+        assert_eq!(
+            session.replies_first,
+            [Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection")]
+        );
+    }
+
+    // A data connection no transfer command was sent for is forgotten, so that the next transfer command
+    // finds none and is answered 425 at once rather than handed to a data port that is gone.
+    #[test]
+    fn giving_up_a_data_connection_without_a_command_forgets_it() {
+        let mut session = session();
+        set_up_data_connection(&mut session, 1);
+
+        assert_eq!(session.give_up_data_connection(Some(1)), GaveUp::DataConnection);
+        assert!(session.data_cmd_tx.is_none(), "the next transfer command would be handed to the data port");
+        assert!(session.data_cmd_rx.is_none());
+        assert!(session.replies_first.is_empty(), "nothing waited for a reply");
+    }
+
+    // A data connection the client has opened waits for its transfer command, which the wait for the
+    // connection, running out afterwards, must not take from it.
+    #[test]
+    fn giving_up_an_opened_data_connection_leaves_it_alone() {
+        let mut session = session();
+        set_up_data_connection(&mut session, 1);
+        let opened = session.data_cmd_rx.take();
+
+        assert_eq!(session.give_up_data_connection(Some(1)), GaveUp::Nothing);
+        assert!(session.data_cmd_tx.is_some(), "the opened data connection lost its transfer command's way in");
+        drop(opened);
     }
 }

@@ -12,7 +12,7 @@ use crate::{
     storage::{Metadata, StorageBackend},
 };
 use async_trait::async_trait;
-use std::{fmt::Debug, io, net::SocketAddr, ops::RangeInclusive};
+use std::{fmt::Debug, io, net::SocketAddr, ops::RangeInclusive, sync::Arc};
 use tokio::net::TcpSocket;
 use tokio::sync::{
     mpsc::{Receiver, Sender, channel},
@@ -125,11 +125,20 @@ where
         // We cannot await this since we first need to let the client know where to connect :-)
         tokio::spawn(async move {
             // Timeout if the client doesn't connect to the socket in a while, to avoid leaving the socket hanging open permanently.
+            // Either way the listener is closed, so a transfer command waiting for it gets its 425.
             let r = tokio::time::timeout(accept_timeout, listener.accept()).await;
             match r {
                 Ok(Ok((socket, _socket_addr))) => datachan::spawn_processing(args.logger, args.session, socket, Some(data_conn)).await,
-                Ok(Err(e)) => slog::error!(args.logger, "Error waiting for data connection: {}", e),
-                Err(_) => slog::warn!(args.logger, "Client did not connect to data port in time"),
+                Ok(Err(e)) => {
+                    slog::error!(args.logger, "Error waiting for data connection: {}", e);
+                    datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
+                }
+                Err(_) => {
+                    let gave_up = datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
+                    if gave_up {
+                        slog::warn!(args.logger, "Client did not connect to data port in time");
+                    }
+                }
             }
         });
     }
@@ -159,7 +168,22 @@ where
             // then, does not take the new data connection's place. The client learns of the new port
             // only from this reply.
             if reply.is_positive() {
-                setup_inter_loop_comms(args.session.clone(), args.tx_control_chan).await;
+                let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan).await;
+                let accept_timeout = args.session.lock().await.data_timeouts.passive_accept;
+                // The switchboard hands the connection over when the client opens it; this only gives
+                // up on it once the wait runs out, as the legacy mode's listener does. It does not keep
+                // the session alive.
+                let (session, logger) = (Arc::downgrade(&args.session), args.logger);
+                tokio::spawn(async move {
+                    tokio::time::sleep(accept_timeout).await;
+                    let Some(session) = session.upgrade() else {
+                        return;
+                    };
+                    let gave_up = datachan::give_up_data_connection(&logger, &mut *session.lock().await, Some(data_conn));
+                    if gave_up {
+                        slog::warn!(logger, "Client did not connect to data port in time");
+                    }
+                });
             }
             Ok(reply)
         }

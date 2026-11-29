@@ -630,6 +630,8 @@ where
             CommandChannelReply(reply) => Ok(reply),
             // The control loop takes the transfer's reply out of it before the event chain sees it.
             TransferEnded { .. } => Ok(Reply::none()),
+            // The control loop writes the session's replies_first ahead of this reply.
+            PendingReplies => Ok(Reply::none()),
         }
     }
 

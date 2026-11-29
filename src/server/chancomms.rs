@@ -210,6 +210,11 @@ pub enum ControlChanMsg {
     /// command is read in between that would find the transfer still in progress or answer an ABOR
     /// before it.
     TransferEnded { id: u64, reply: Box<ControlChanMsg> },
+    /// A task other than a command handler has left replies in the session's `replies_first`, such as
+    /// the 425 of a transfer command whose data connection the client never opened. The control loop
+    /// writes them as it handles this message, unless the reply to a command it read in the meantime has
+    /// written them first, so that they keep their place before any reply that follows them.
+    PendingReplies,
 }
 
 impl fmt::Display for ControlChanMsg {
