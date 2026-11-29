@@ -246,6 +246,10 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     }
 
     /// Returns the entries in the directory at `path`.
+    ///
+    /// When the client aborts a `LIST`, `NLST` or `MLSD` with `ABOR`, the server answers it at once and
+    /// does not use this method's result; its call is awaited for up to 5 seconds before the session's
+    /// next transfer, then cancelled (its future dropped).
     async fn list<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P) -> Result<Vec<Fileinfo<std::path::PathBuf, Self::Metadata>>>
     where
         <Self as StorageBackend<User>>::Metadata: Metadata;
@@ -315,8 +319,10 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// When the client aborts the download with `ABOR`, the server closes the data connection and
     /// answers the client at once, without waiting for this method to return: from then on every
     /// write to `output` fails with [`std::io::ErrorKind::ConnectionAborted`], as a write fails when
-    /// the client hangs up, and this method's result is not used. A listing aborted so (`LIST`,
-    /// `NLST`, `MLSD`) is not waited for either.
+    /// the client hangs up, and this method's result is not used. The call is awaited for up to 5
+    /// seconds before the session's next transfer, so that a backend ending on that failed write can
+    /// clean up, then cancelled (its future dropped); the session's control connection closing
+    /// cancels it too.
     async fn get_into<'a, P, W: ?Sized>(&self, user: &User, path: P, start_pos: u64, output: &'a mut W) -> Result<u64>
     where
         W: tokio::io::AsyncWrite + Unpin + Sync + Send,
@@ -328,6 +334,10 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
 
     /// Returns a reader for the file contents beginning at `start_pos`. A nonzero offset is used
     /// for FTP `REST` only when this backend advertises [`FEATURE_RESTART`].
+    ///
+    /// Read by the default [`get_into`](Self::get_into): on `ABOR`, the reader is dropped once the
+    /// server's next write to the client fails, and a call that has not returned yet is cancelled as
+    /// `get_into` describes.
     async fn get<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P, start_pos: u64) -> Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>>;
 
     /// Writes all bytes from `input` to `path`, beginning at `start_pos`, and returns the number of

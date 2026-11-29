@@ -47,9 +47,12 @@
   read only after the transfer ends, so it finds nothing to abort.
 - libunftp: `ABOR` aborts a running `RETR`, `LIST`, `NLST` or `MLSD` as it aborts an upload: the data connection is
   closed, the transfer is answered with `426` and the `ABOR` with `226` (RFC 959, section 4.1.3), at once. The
-  transfer's own `226` used to come, before the `ABOR`'s, only once the backend had sent everything. The backend is
-  not waited for: its next write fails with `ConnectionAborted`, as when the client hangs up.
-- unftp-core: Document what `StorageBackend::get_into` sees when the client aborts the download.
+  transfer's own `226` used to come, before the `ABOR`'s, only once the backend had sent everything. The client is
+  not kept waiting for the backend: its next write fails with `ConnectionAborted`, as when the client hangs up. The
+  session's next transfer waits up to 5 seconds for that backend call to end before it calls the backend, then
+  cancels it, and the end of the control connection cancels it too, so a session runs at most one backend call
+  left over from an `ABOR`, however many transfers its client aborts.
+- unftp-core: Document what `StorageBackend::get_into`, `get` and `list` see when the client aborts the transfer.
 - libunftp: Answer a `LIST`, `NLST` or `MLSD` whose listing cannot be sent in full after its `150`, such as one whose
   client closed the data connection, with `426 Connection closed; transfer aborted`. `LIST` and `NLST` sent no final
   reply, which left the client waiting, and `MLSD` answered `450`.

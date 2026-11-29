@@ -5,6 +5,7 @@ use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::metrics;
 use crate::server::chancomms::{self, DataChanCmd, QueuedCommand, TransferHandle};
 use crate::server::controlchan::Reply;
+use crate::server::datachan::AbortedBackendCalls;
 use crate::server::failed_logins::FailedLoginsCache;
 use crate::server::switchboard::SocketAddrPair;
 use crate::server::switchboard::SwitchboardKey;
@@ -88,6 +89,9 @@ where
     // Replies a command handler owes to an earlier command, such as the 426 of a transfer ABOR cancels.
     // The control loop writes them, in order, right before the handler's own reply.
     pub(crate) replies_first: Vec<Reply>,
+    // The storage backend call a download or a listing that ABOR aborted left running. The next transfer
+    // waits for it, up to a grace, before calling the backend, and the control loop cancels it as it ends.
+    pub(crate) aborted_calls: AbortedBackendCalls,
     // This may not be needed here...
     pub control_msg_tx: Option<Sender<ControlChanMsg>>,
     // The socket address of the client on the control channel
@@ -140,6 +144,7 @@ where
             transfer: None,
             last_transfer_id: 0,
             replies_first: Vec::new(),
+            aborted_calls: AbortedBackendCalls::default(),
             control_msg_tx: None,
             source,
             control_connection: None,

@@ -45,6 +45,10 @@ const IMPATIENT_ADDR: &str = "127.0.0.1:2159";
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long the server's next transfer waits for the backend call of an aborted one to end before it
+/// cancels that call.
+const ABORTED_CALL_GRACE: Duration = Duration::from_secs(5);
+
 /// What every `RETR` serves. Each byte names its own offset, so the bytes received show where the read began.
 const CONTENT: &str = "0123456789abcdef";
 
@@ -98,6 +102,8 @@ enum Seen {
     Wrote(std::result::Result<(), std::io::ErrorKind>),
     /// A held transfer was polled again, so something woke the data channel while the backend held it.
     PolledWhileHeld,
+    /// A held download was cancelled while the backend held it: its future was dropped.
+    Cancelled,
 }
 
 struct Probe {
@@ -154,9 +160,34 @@ fn file_name(path: &Path) -> String {
 /// releases a transfer it holds.
 fn probe(name: &str) -> (mpsc::UnboundedReceiver<Seen>, oneshot::Sender<()>) {
     let (seen, seen_rx) = mpsc::unbounded_channel();
+    (seen_rx, probe_reporting_to(name, &seen))
+}
+
+/// Like [`probe`], with the backend reporting its work on `name` to `seen`, so that one receiver sees the
+/// work on several files in the order the backend did it.
+fn probe_reporting_to(name: &str, seen: &mpsc::UnboundedSender<Seen>) -> oneshot::Sender<()> {
     let (release_tx, release) = oneshot::channel();
+    let seen = seen.clone();
     PROBES.lock().unwrap().insert(name.to_owned(), Probe { seen, release });
-    (seen_rx, release_tx)
+    release_tx
+}
+
+/// Reports [`Seen::Cancelled`] when dropped before [`ReportCancel::disarm`].
+struct ReportCancel(Option<mpsc::UnboundedSender<Seen>>);
+
+impl ReportCancel {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ReportCancel {
+    fn drop(&mut self) {
+        // A test that has ended no longer listens, and a panic here could come while one unwinds.
+        if let Some(seen) = self.0.take() {
+            let _ = seen.send(Seen::Cancelled);
+        }
+    }
 }
 
 fn take_probe(path: &Path) -> Probe {
@@ -243,7 +274,9 @@ impl StorageBackend<DefaultUser> for TestStorage {
         let (first, second) = CONTENT.split_at(CONTENT.len() / 2);
         output.write_all(first.as_bytes()).await?;
         output.flush().await?;
+        let cancelled = ReportCancel(Some(probe.seen.clone()));
         hold(probe.release, &probe.seen).await;
+        cancelled.disarm();
         if file_name(path.as_ref()).starts_with(PANICKING) {
             panic!("the test backend panics, as asked");
         }
@@ -680,6 +713,65 @@ async fn a_second_abor_during_a_download_gets_its_own_226() {
     release.send(()).unwrap();
     assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
     assert_eq!(next(&mut seen).await, Seen::Wrote(Err(std::io::ErrorKind::ConnectionAborted)));
+}
+
+/// Aborts the held download `name` the backend has started, and checks the replies to the ABOR.
+async fn abort_held_download(client: &mut Client, name: &str) {
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+    client.send("ABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+}
+
+// ABOR answers the client without waiting for the backend, so a backend that holds an aborted download
+// without writing to it keeps running. The next transfer waits for it up to a grace, then cancels it, and
+// only then calls the backend: a session runs at most one backend call for its transfer and one ending
+// after an ABOR, however many transfers the client aborts, and a backend that serves one call at a time
+// per session is free for the next transfer. The download and the listing report to one receiver, which
+// sees the backend's work in the order it was done.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_transfer_cancels_an_aborted_download_the_backend_still_holds() {
+    initialize();
+    let mut client = Client::login().await;
+    let (reports, mut seen) = mpsc::unbounded_channel();
+    let download = format!("{HELD}-download-never-released.txt");
+    let _never_released = probe_reporting_to(&download, &reports);
+    let listing = format!("{HELD}-listing-after-abor");
+    let release_listing = probe_reporting_to(&listing, &reports);
+
+    abort_held_download(&mut client, &download).await;
+    let addr = client.pasv().await;
+    client.command(&format!("LIST {listing}"), "150 Sending directory list").await;
+    let listed = tcp_pasv_connect(addr).await.unwrap();
+    let cancelled = tokio::time::timeout(ABORTED_CALL_GRACE + PATIENCE, seen.recv()).await;
+    let cancelled = cancelled.expect("the held download was not cancelled in time");
+    assert_eq!(cancelled, Some(Seen::Cancelled), "the held download ends before the listing starts");
+    assert_eq!(next(&mut seen).await, Seen::Started, "the listing starts once the download is cancelled");
+
+    release_listing.send(()).unwrap();
+    read_to_end(listed).await;
+    assert_eq!(client.reply().await, "226 Listed the directory");
+}
+
+// The backend call an aborted download left running ends with the session. The PASV keeps the session
+// alive past its control loop, as its data port waits for a connection, so the call is cancelled as the
+// control loop ends, not only once the session is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_cancels_an_aborted_download_the_backend_still_holds() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-quit-after-abor.txt");
+    let (mut seen, _never_released) = probe(&name);
+
+    abort_held_download(&mut client, &name).await;
+    client.pasv().await;
+    client.command("QUIT", "221 Bye!").await;
+    assert_eq!(next(&mut seen).await, Seen::Cancelled);
 }
 
 // An ABOR right behind STOR aborts the upload whether it arrives before the server has taken the data

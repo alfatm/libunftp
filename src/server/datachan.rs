@@ -37,6 +37,7 @@ where
     pub cwd: PathBuf,
     pub ftps_mode: FtpsConfig,
     pub logger: slog::Logger,
+    pub aborted_calls: AbortedBackendCalls,
 }
 
 use std::fmt;
@@ -243,16 +244,116 @@ impl DataConnectionCloser {
     }
 }
 
+/// How long a transfer waits, before it calls the storage backend, for the backend call of an earlier
+/// transfer that ABOR aborted to end. That call's next write to the closed data connection fails, so a
+/// backend that is still writing ends well within this; one that holds the call without writing, such
+/// as a large listing being built or a download waiting on its source, is cancelled once it runs out.
+/// A session so runs at most one backend call for its transfer and one ending after an ABOR, however
+/// many transfers the client aborts, and a backend that serves one call at a time per session (one
+/// connection to a remote server) is free for the next transfer.
+const ABORTED_CALL_GRACE: Duration = Duration::from_secs(5);
+
+/// The storage backend call of a download or a listing that ABOR aborted, still running in its task
+/// after the client was answered. Dropping it cancels the call.
+struct AbortedBackendCall {
+    cancel: tokio::task::AbortHandle,
+    ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl AbortedBackendCall {
+    fn new<T: Send + 'static>(task: tokio::task::JoinHandle<T>) -> AbortedBackendCall {
+        let cancel = task.abort_handle();
+        let ended = Box::pin(async move {
+            // The call's output and a panic in it are of no use any more: the transfer is answered.
+            let _ = task.await;
+        });
+        AbortedBackendCall { cancel, ended }
+    }
+}
+
+impl Drop for AbortedBackendCall {
+    fn drop(&mut self) {
+        self.cancel.abort();
+    }
+}
+
+/// Where a session keeps the backend call its last aborted download or listing left running, shared by
+/// the session's data connections and its control loop.
+#[derive(Clone, Default)]
+pub(crate) struct AbortedBackendCalls(Arc<std::sync::Mutex<Option<AbortedBackendCall>>>);
+
+impl fmt::Debug for AbortedBackendCalls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let running = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+        f.debug_struct("AbortedBackendCalls").field("running", &running).finish()
+    }
+}
+
+impl AbortedBackendCalls {
+    /// Keeps `call` until the next transfer settles it. A call kept before is cancelled, though there is
+    /// none: every transfer settles the last one before it calls the backend.
+    fn keep(&self, call: AbortedBackendCall) {
+        let replaced = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(call);
+        drop(replaced);
+    }
+
+    fn take(&self) -> Option<AbortedBackendCall> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Waits up to [`ABORTED_CALL_GRACE`] for the kept call to end, then cancels it, and returns once the
+    /// backend is done with it.
+    async fn settle(&self, logger: &slog::Logger) {
+        let Some(mut call) = self.take() else {
+            return;
+        };
+        let ended = tokio::time::timeout(ABORTED_CALL_GRACE, &mut call.ended).await;
+        if ended.is_err() {
+            slog::warn!(
+                logger,
+                "The storage backend did not end the call of an aborted transfer within {}; cancelling it",
+                HumanDuration(ABORTED_CALL_GRACE)
+            );
+            call.cancel.abort();
+            // A cancelled task drops the backend's future before its handle completes.
+            (&mut call.ended).await;
+        }
+    }
+
+    /// Cancels the kept call, if any.
+    pub(crate) fn cancel(&self) {
+        let call = self.take();
+        drop(call);
+    }
+}
+
+/// Cancels the backend call an aborted transfer left running as the control loop ends, whichever way
+/// it ends: with the session gone, no transfer settles it.
+pub(crate) struct CancelAbortedCallOnExit(pub(crate) AbortedBackendCalls);
+
+impl Drop for CancelAbortedCallOnExit {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Runs `send`, a download or a listing writing to an [`AbortableWriter`], in a task of its own, and
 /// returns its output. If ABOR arrives first, closes the data connection through `closer` and returns
 /// `None` at once: the backend's next write fails, and the backend ends in that task without the
-/// client waiting for it, as a backend may hold on to a download without writing to it.
-async fn until_sent_or_aborted<F>(send: F, closer: DataConnectionCloser, abort: &mut AbortSubscription) -> Option<F::Output>
+/// client waiting for it, as a backend may hold on to a download without writing to it. The task is
+/// kept in `aborted_calls`, so that the next transfer waits for it, or cancels it, before calling the
+/// backend.
+async fn until_sent_or_aborted<F>(
+    send: F,
+    closer: DataConnectionCloser,
+    abort: &mut AbortSubscription,
+    aborted_calls: &AbortedBackendCalls,
+) -> Option<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let mut sending = tokio::spawn(send);
+    let mut sending = tokio::spawn(tracing::Instrument::in_current_span(send));
     let joined = tokio::select! {
         // When the transfer is done and ABOR is waiting too, the transfer keeps its result, and the ABOR
         // gets only its 226.
@@ -260,6 +361,7 @@ where
         joined = &mut sending => joined,
         () = abort.requested() => {
             closer.close();
+            aborted_calls.keep(AbortedBackendCall::new(sending));
             return None;
         }
     };
@@ -268,6 +370,9 @@ where
         // A panic in the backend is the transfer's panic, which the data channel answers with 451.
         Err(err) => match err.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
+            // Only the runtime cancels the task while it is awaited here, as it shuts down: its handle
+            // reaches `aborted_calls`, which cancels it, only once ABOR has detached it. The data
+            // channel's own task then ends with the rest of the runtime.
             Err(err) => panic!("The transfer's task was cancelled: {err}"),
         },
     }
@@ -364,6 +469,9 @@ where
         slog::debug!(self.logger, "Data channel command received: {:?}", command; "path" => p);
         let control_msg_tx = self.control_msg_tx.clone();
         let logger = self.logger.clone();
+        // The backend call an aborted transfer before this one left running ends, or is cancelled, before
+        // this transfer calls the backend.
+        self.aborted_calls.settle(&logger).await;
         let reply = self.execute_command(command, &mut abort).await;
         end_transfer(&control_msg_tx, &logger, abort.id(), reply).await;
     }
@@ -397,7 +505,7 @@ where
             let result = storage.get_into((*user).as_ref().unwrap(), get_path, start_pos, &mut output).await;
             (result, output)
         };
-        let sent = until_sent_or_aborted(get, closer, abort).await;
+        let sent = until_sent_or_aborted(get, closer, abort, &self.aborted_calls).await;
         let Some((result, mut output)) = sent else {
             // only register transfer errors for a single file transfer once
             if start_pos == 0 {
@@ -633,7 +741,7 @@ where
             };
             (sent, output)
         };
-        let listed = until_sent_or_aborted(list, closer, abort).await;
+        let listed = until_sent_or_aborted(list, closer, abort, &self.aborted_calls).await;
         let Some((list_result, mut output)) = listed else {
             metrics::inc_transferred(command.as_lower_str(), "client-interrupted");
             return aborted_by_abor(&self.logger, command.as_str(), &path, start_time.elapsed());
@@ -734,7 +842,7 @@ where
             };
             (sent, output)
         };
-        let listed = until_sent_or_aborted(list, closer, abort).await;
+        let listed = until_sent_or_aborted(list, closer, abort, &self.aborted_calls).await;
         let Some((list_result, mut output)) = listed else {
             metrics::inc_transferred("mlsd", "client-interrupted");
             return aborted_by_abor(&self.logger, "MLSD", &path, start_time.elapsed());
@@ -916,6 +1024,7 @@ where
             cwd: session.cwd.clone(),
             ftps_mode,
             logger,
+            aborted_calls: session.aborted_calls.clone(),
         };
 
         (command_executor, data_cmd_rx)
@@ -1072,11 +1181,13 @@ impl ListCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{nlst_failure, wait_for_command};
+    use super::{AbortedBackendCall, AbortedBackendCalls, nlst_failure, wait_for_command};
     use crate::server::chancomms::{DataChanCmd, QueuedCommand, transfer_handle};
     use crate::storage::{Error, ErrorKind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
 
     const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -1122,5 +1233,27 @@ mod tests {
         let waited = tokio::time::timeout(PATIENCE, wait_for_command(&logger, &mut rx)).await;
         let command = waited.expect("still waiting for a command").map(|queued| queued.command);
         assert_eq!(command, Some(queued_retr().command), "a command sent before the channel closed is received");
+    }
+
+    // The backend call an aborted transfer left running is waited for, not cancelled, when it ends within
+    // the grace: a backend that ends on its failed write gets to clean up before the next transfer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_next_transfer_waits_for_an_aborted_call_that_ends_within_the_grace() {
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let (release, released) = oneshot::channel::<()>();
+        let ended = Arc::new(AtomicBool::new(false));
+        let call = tokio::spawn({
+            let ended = Arc::clone(&ended);
+            async move {
+                released.await.unwrap();
+                ended.store(true, Ordering::Relaxed);
+            }
+        });
+        let calls = AbortedBackendCalls::default();
+        calls.keep(AbortedBackendCall::new(call));
+
+        let settled = tokio::time::timeout(PATIENCE, async { tokio::join!(calls.settle(&logger), async { release.send(()).unwrap() }) }).await;
+        assert!(settled.is_ok(), "the call was not settled in time");
+        assert!(ended.load(Ordering::Relaxed), "the call was cancelled rather than waited for");
     }
 }

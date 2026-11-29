@@ -22,7 +22,7 @@ use crate::{
             middleware::ControlChanMiddleware,
             notify::EventDispatcherMiddleware,
         },
-        datachan::{abor_reply, transfer_aborted_reply},
+        datachan::{CancelAbortedCallOnExit, abor_reply, transfer_aborted_reply},
         failed_logins::FailedLoginsCache,
         ftpserver::options::{FtpsRequired, PassiveHost, SiteCommandHandler, SiteMd5},
         session::SharedSession,
@@ -230,6 +230,7 @@ where
         slog::warn!(logger, "Could not keep urgent data in the control connection's stream: {}", err);
     }
 
+    let aborted_calls = session.aborted_calls.clone();
     let shared_session: SharedSession<Storage, User> = Arc::new(Mutex::new(session));
 
     let event_chain = PrimaryEventHandler {
@@ -293,6 +294,7 @@ where
     let jh = tokio::spawn(async move {
         // The control channel event loop
         slog::info!(logger, "Starting control loop");
+        let _cancel_aborted_call = CancelAbortedCallOnExit(aborted_calls);
         // A command read while a transfer is in progress that would be answered before the transfer, out
         // of the order the client sent them in, waits here until the transfer's final reply is written.
         // While one waits, the control connection is not read, so nothing more is buffered.
