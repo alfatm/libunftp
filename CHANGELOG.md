@@ -29,6 +29,22 @@
   holding only the appended bytes.
 - libunftp: `STOU` after `REST` writes its new file from offset 0. It passed the `REST` offset to the
   backend, which wrote the upload at that offset into a new, zero-filled file.
+- libunftp: Answer `ABOR` sent after a transfer command but before its data connection is opened with `426`, then
+  `226`, and cancel the transfer: a data connection the client opens for it afterwards is closed.
+- libunftp: Stop refusing `PASV`, `EPSV` and `PORT` while a transfer is in progress. A transfer command still waiting
+  for a data connection that a later `PASV`, `EPSV` or `PORT` replaces is answered with `425`, before that command's
+  reply.
+- libunftp: Close the data connection on `ABOR` when no transfer is in progress.
+- libunftp: Close a connection the client opens late to a passive port that a later `PASV` or `EPSV` replaced,
+  rather than taking it for the new data connection.
+- libunftp: Close a data connection that waits for its transfer command once the client replaces it with another.
+- libunftp: Answer a transfer whose data channel panics with `451`, rather than leaving the client waiting for its
+  reply.
+- libunftp: Hold off the idle session timeout only while a transfer's data connection is open, not while an opened
+  data connection waits for a command.
+- libunftp: While a transfer's data connection is open, answer only `ABOR` and `STAT` at once; any other command,
+  `NOOP` and `QUIT` included, is answered after the transfer's final reply, in the order the client sent it, and the
+  control connection is not read further until then.
 
 ### libunftp 0.25.1
 
