@@ -67,6 +67,8 @@
 - libunftp: `QUIT` sent while a transfer command waits for its data connection cancels that transfer, answered with
   `426` before the `221`, rather than leaving it to start under a closed session if the data connection opened as
   `QUIT` was handled.
+- libunftp: Close an idle session with `421 Session timed out. Closing control connection` (RFC 959, section 4.2),
+  rather than with `221`, the reply to `QUIT`.
 
 ### libunftp 0.25.1
 

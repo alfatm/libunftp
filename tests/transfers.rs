@@ -1214,7 +1214,7 @@ async fn an_idle_data_connection_does_not_hold_off_the_idle_timeout() {
 
     let addr = client.pasv().await;
     let _data = tcp_pasv_connect(addr).await.unwrap();
-    assert_eq!(client.reply().await, "221 Session timed out. Closing control connection");
+    assert_eq!(client.reply().await, "421 Session timed out. Closing control connection");
 }
 
 // The control connection does not time out while its transfer is in progress, however long the transfer
@@ -1234,7 +1234,7 @@ async fn a_session_does_not_time_out_while_its_transfer_is_in_progress() {
     tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
 
     let mut idle = Client::login_to(IMPATIENT_ADDR).await;
-    assert_eq!(idle.reply().await, "221 Session timed out. Closing control connection");
+    assert_eq!(idle.reply().await, "421 Session timed out. Closing control connection");
 
     release.send(()).unwrap();
     read_to_end(data).await;

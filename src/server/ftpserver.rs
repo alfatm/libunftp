@@ -566,6 +566,9 @@ where
 
     /// Set the idle session timeout in seconds. The default is 600 seconds.
     ///
+    /// A session that sends no command for that long, with no transfer in progress, is answered
+    /// `421 Session timed out. Closing control connection` and its control connection is closed.
+    ///
     /// # Example
     ///
     /// ```rust
