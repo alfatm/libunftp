@@ -176,18 +176,15 @@ struct Client {
 impl Client {
     async fn login() -> Client {
         start_server();
-        let mut errcount = 0;
-        let stream = loop {
-            let connected = TcpStream::connect(ADDR).await;
-            match connected {
-                Ok(stream) => break stream,
-                Err(err) if errcount > 2 => panic!("could not connect to the test server: {err}"),
-                Err(_) => {
-                    errcount += 1;
-                    tokio::time::sleep(Duration::new(1, 0)).await;
-                }
+        let mut connected = TcpStream::connect(ADDR).await;
+        for _ in 0..3 {
+            if connected.is_ok() {
+                break;
             }
-        };
+            tokio::time::sleep(Duration::new(1, 0)).await;
+            connected = TcpStream::connect(ADDR).await;
+        }
+        let stream = connected.unwrap_or_else(|err| panic!("could not connect to the test server: {err}"));
         let (replies, commands) = stream.into_split();
         let mut client = Client {
             replies: BufReader::new(replies),

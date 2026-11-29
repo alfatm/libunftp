@@ -570,18 +570,15 @@ impl Client {
     }
 
     async fn connect(addr: &str) -> TcpStream {
-        let mut errcount = 0;
-        loop {
-            let connected = TcpStream::connect(addr).await;
-            match connected {
-                Ok(stream) => break stream,
-                Err(err) if errcount > 2 => panic!("could not connect to the test server: {err}"),
-                Err(_) => {
-                    errcount += 1;
-                    tokio::time::sleep(Duration::new(1, 0)).await;
-                }
+        let mut connected = TcpStream::connect(addr).await;
+        for _ in 0..3 {
+            if connected.is_ok() {
+                break;
             }
+            tokio::time::sleep(Duration::new(1, 0)).await;
+            connected = TcpStream::connect(addr).await;
         }
+        connected.unwrap_or_else(|err| panic!("could not connect to the test server: {err}"))
     }
 
     async fn login_on(stream: TcpStream) -> Client {
