@@ -62,17 +62,13 @@ const UNREADABLE: &str = "unreadable";
 const WATCHED: &str = "watched";
 
 /// Like [`WATCHED`], and the backend holds the transfer until the probe releases it: `put` once it has
-/// read to EOF, `get_into` once it has sent the first half of [`CONTENT`], `list` before it lists anything.
+/// read to EOF, `get_into` once it has sent the first half of [`CONTENT`], `list` before it lists anything
+/// (it then lists [`HELD_ENTRIES`]).
 const HELD: &str = "held";
+const HELD_ENTRIES: [&str; 3] = ["first.txt", "second.txt", "third.txt"];
 
-/// Like [`HELD`], and `get_into` panics once the probe releases it.
+/// Like [`HELD`], and `get_into` and `put` panic once the probe releases them.
 const PANICKING: &str = "held-panicking";
-
-/// `list` lists [`BIG_ENTRIES`] files in a directory whose name starts with this, each named with 200
-/// characters: a listing of several megabytes, far more than the data connection's buffers hold, so that
-/// sending it to a client that has closed the data connection fails.
-const BIG: &str = "big";
-const BIG_ENTRIES: usize = 80_000;
 
 /// `metadata` of a file whose name starts with this reports to the [`probe`] that it was called, then
 /// holds until the probe releases it, then finds no file: its error reports [`Seen::Answered`] once the
@@ -269,17 +265,15 @@ impl StorageBackend<DefaultUser> for TestStorage {
 
     async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P) -> Result<Vec<Fileinfo<PathBuf, Self::Metadata>>> {
         let name = file_name(path.as_ref());
-        if name.starts_with(BIG) {
-            let entry = |n: usize| Fileinfo {
-                path: PathBuf::from(format!("{n:0>200}")),
-                metadata: Meta { len: 0 },
-            };
-            return Ok((0..BIG_ENTRIES).map(entry).collect());
-        }
         if name.starts_with(HELD) {
             let probe = take_probe(path.as_ref());
             probe.seen.send(Seen::Started).unwrap();
             hold(probe.release, &probe.seen).await;
+            let entry = |name: &&str| Fileinfo {
+                path: PathBuf::from(name),
+                metadata: Meta { len: 0 },
+            };
+            return Ok(HELD_ENTRIES.iter().map(entry).collect());
         }
         Ok(vec![])
     }
@@ -349,6 +343,9 @@ impl StorageBackend<DefaultUser> for TestStorage {
         let total = ended.map_err(|err| Error::new(ErrorKind::ConnectionClosed, err))?;
         if name.starts_with(HELD) {
             hold(probe.release, &probe.seen).await;
+        }
+        if name.starts_with(PANICKING) {
+            panic!("the test backend panics, as asked");
         }
         Ok(total)
     }
@@ -689,22 +686,26 @@ async fn abor_with_no_transfer_gets_a_single_226() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
-// A listing the server fails to send in full after its 150, here because the client closed the data
-// connection after reading only its start, ends abnormally: LIST, NLST and MLSD alike are answered with
-// 426 (RFC 959, section 4.1.3), so the client is not left waiting for a reply, and the session goes on.
+// A listing the server fails to send after its 150, here because the client reset the data connection
+// while the backend was still listing, ends abnormally: LIST, NLST and MLSD alike are answered with 426
+// (RFC 959, section 4.1.3), so the client is not left waiting for a reply, and the session goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listing_that_fails_to_send_gets_426() {
     initialize();
     let mut client = Client::login().await;
 
     for command in ["LIST", "NLST", "MLSD"] {
+        let name = format!("{HELD}-listing-reset-{command}");
+        let (mut seen, release) = probe(&name);
+
         let addr = client.pasv().await;
-        client.command(&format!("{command} {BIG}-dir"), "150 Sending directory list").await;
-        let mut data = tcp_pasv_connect(addr).await.unwrap();
-        let mut start = [0_u8; 100];
-        tokio::time::timeout(PATIENCE, data.read_exact(&mut start)).await.unwrap().unwrap();
-        // Closed with bytes unread, the connection is reset, and the server's next write to it fails.
+        client.command(&format!("{command} {name}"), "150 Sending directory list").await;
+        let data = tcp_pasv_connect(addr).await.unwrap();
+        assert_eq!(next(&mut seen).await, Seen::Started, "the backend lists for {command}");
+        // Closed with a zero linger, the connection is reset, so the server's write of the listing fails.
+        data.set_zero_linger().unwrap();
         drop(data);
+        release.send(()).unwrap();
         assert_eq!(client.reply().await, "426 Connection closed; transfer aborted", "reply to {command}");
     }
     client.command("NOOP", "200 Successfully did nothing").await;
@@ -1166,6 +1167,33 @@ async fn a_transfer_whose_data_channel_panics_gets_451() {
     assert_eq!(client.reply().await, "451 Requested action aborted: local error in processing");
     assert_eq!(client.reply().await, "200 Successfully did nothing");
     assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+    client.command("ABOR", "226 Data channel already closed").await;
+}
+
+// An ABOR counted for a transfer whose backend then panics gets its 226 after the 451, as the ABORs a
+// transfer received are answered after its final reply (RFC 959, section 4.1.3). The upload has been read
+// to its end, so the ABOR does not abort it: the backend, holding the upload, is polled again for it, and
+// panics once released.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abor_counted_before_the_backend_panics_is_answered_after_the_451() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{PANICKING}-upload.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+
+    client.send("ABOR").await;
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld, "the ABOR reached the upload");
+    release.send(()).unwrap();
+    assert_eq!(client.reply().await, "451 Requested action aborted: local error in processing");
+    assert_eq!(client.reply().await, "226 Closed data channel");
     client.command("ABOR", "226 Data channel already closed").await;
 }
 
