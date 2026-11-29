@@ -177,7 +177,7 @@ where
 
 /// Every port of `range` once, starting at the one `offset` picks and wrapping around past the range's
 /// last port. Counts in `u32`, so that a range ending at 65535 and a range of a single port work.
-fn ports_from(range: &RangeInclusive<u16>, offset: u32) -> impl Iterator<Item = u16> + use<> {
+pub(crate) fn ports_from(range: &RangeInclusive<u16>, offset: u32) -> impl Iterator<Item = u16> + use<> {
     let start = u32::from(*range.start());
     // An empty range, its end below its start, has no port.
     let size = (u32::from(*range.end()) + 1).saturating_sub(start);

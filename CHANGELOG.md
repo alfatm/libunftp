@@ -106,6 +106,9 @@
 - libunftp: In the pooled listener mode, a passive port range of a single port works, and the last port of a range
   is handed out too. A single port divided by zero, which panicked the listener, and the search for a free port
   never reached the range's last port.
+- libunftp: `PASV` and `EPSV` work with a passive port range of every port, `0..=65535`, and answer one with no
+  port, its end below its start, with `425`: the size of either range overflowed, which panicked the command's
+  handler and ended the session. A port that cannot be bound is no longer tried twice for one command.
 - libunftp: Refuse `PORT` to another host than the client's with `500 Illegal PORT command: not the client's address`
   (RFC 2577, section 3), as vsftpd and ProFTPD do, without connecting to it. The server connected, answered
   `200 PORT command successful`, then closed the connection, so the client learned of the refusal only from its

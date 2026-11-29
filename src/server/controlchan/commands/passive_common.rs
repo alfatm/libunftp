@@ -8,6 +8,7 @@ use crate::{
         controlchan::{Reply, ReplyCode, error::ControlChanError, handler::CommandContext},
         datachan,
         session::SharedSession,
+        switchboard::ports_from,
     },
     storage::{Metadata, StorageBackend},
 };
@@ -30,28 +31,28 @@ where
     async fn build_reply(&self, args: &CommandContext<Storage, User>, port: u16) -> Result<Reply, ControlChanError>;
 }
 
+/// Binds a socket to a port of `passive_ports`, trying up to [`BIND_RETRIES`] of them from a random one on,
+/// each once. The ports are counted as [`ports_from`] counts them, so that a range ending at 65535 and a
+/// range of a single port work, and an empty range, its end below its start, fails rather than panics.
 #[tracing_attributes::instrument]
 pub(crate) fn try_port_range(local_addr: SocketAddr, passive_ports: RangeInclusive<u16>) -> io::Result<TcpSocket> {
     let ip = local_addr.ip();
-    let rng_length = passive_ports.end() - passive_ports.start() + 1;
+    let random_u32 = {
+        let mut data = [0; 4];
+        getrandom::fill(&mut data).expect("Error generating random port");
+        u32::from_ne_bytes(data)
+    };
 
-    let mut socket: io::Result<TcpSocket> = Err(io::Error::new(io::ErrorKind::InvalidInput, "Bind retries cannot be 0"));
-
-    for _ in 1..BIND_RETRIES {
-        let random_u32 = {
-            let mut data = [0; 4];
-            getrandom::fill(&mut data).expect("Error generating random port");
-            u32::from_ne_bytes(data)
-        };
-
-        let port = random_u32 % rng_length as u32 + *passive_ports.start() as u32;
+    let mut socket: io::Result<TcpSocket> = Err(io::Error::new(io::ErrorKind::InvalidInput, "The passive port range is empty"));
+    for port in ports_from(&passive_ports, random_u32).take(usize::from(BIND_RETRIES)) {
         let s = match ip {
             std::net::IpAddr::V4(_) => TcpSocket::new_v4()?,
             std::net::IpAddr::V6(_) => TcpSocket::new_v6()?,
         };
         s.set_reuseaddr(true)?;
-        if s.bind(std::net::SocketAddr::new(ip, port as u16)).is_ok() {
-            socket = Ok(s);
+        let bound = s.bind(std::net::SocketAddr::new(ip, port));
+        socket = bound.map(|()| s);
+        if socket.is_ok() {
             break;
         }
     }
@@ -213,7 +214,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::wait_from_reply;
+    use super::{try_port_range, wait_from_reply};
     use std::time::Duration;
     use tokio::sync::oneshot;
     use tokio::time::Instant;
@@ -245,5 +246,27 @@ mod tests {
         drop(tell);
         let waited = tokio::time::timeout(WAIT * 10, wait_from_reply(told, WAIT)).await;
         waited.expect("the wait never ran out");
+    }
+
+    const LOOPBACK: &str = "127.0.0.1:21";
+
+    // A range ending at the last port is counted without overflowing: the size of 0..=65535 is beyond what a
+    // u16 holds, and the port picked from a range ending at 65535 may be that last one.
+    #[test]
+    fn a_passive_range_ending_at_the_last_port_is_bound_without_overflowing() {
+        let bound = try_port_range(LOOPBACK.parse().unwrap(), 0..=u16::MAX);
+        assert!(bound.is_ok(), "no port of the full range was bound: {bound:?}");
+        let last = try_port_range(LOOPBACK.parse().unwrap(), u16::MAX..=u16::MAX).unwrap();
+        assert_eq!(last.local_addr().unwrap().port(), u16::MAX);
+    }
+
+    // A range of a single port binds that port, and an empty range, its end below its start, fails rather
+    // than panicking on its size.
+    #[test]
+    fn a_single_port_range_binds_its_port_and_an_empty_one_fails() {
+        let single = try_port_range(LOOPBACK.parse().unwrap(), 2199..=2199).unwrap();
+        assert_eq!(single.local_addr().unwrap().port(), 2199);
+        let empty = try_port_range(LOOPBACK.parse().unwrap(), std::ops::RangeInclusive::new(2199, 2198));
+        assert_eq!(empty.map(|_| ()).map_err(|err| err.kind()), Err(std::io::ErrorKind::InvalidInput));
     }
 }
