@@ -61,6 +61,9 @@ const WATCHED: &str = "watched";
 /// read to EOF, `get_into` once it has sent the first half of [`CONTENT`].
 const HELD: &str = "held";
 
+/// Like [`HELD`], and `get_into` panics once the probe releases it.
+const PANICKING: &str = "held-panicking";
+
 /// Opens the data connection at `addr` and secures it with TLS. The server takes the handshake only once
 /// it has the transfer command.
 async fn tls_pasv_connect(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
@@ -210,6 +213,9 @@ impl StorageBackend<DefaultUser> for TestStorage {
         output.write_all(first.as_bytes()).await?;
         output.flush().await?;
         hold(probe.release, &probe.seen).await;
+        if file_name(path.as_ref()).starts_with(PANICKING) {
+            panic!("the test backend panics, as asked");
+        }
         output.write_all(second.as_bytes()).await?;
         Ok(CONTENT.len() as u64)
     }
@@ -721,6 +727,32 @@ async fn a_session_does_not_time_out_while_its_transfer_is_in_progress() {
     release.send(()).unwrap();
     read_to_end(data).await;
     assert_eq!(busy.reply().await, "226 Successfully sent");
+}
+
+// A transfer whose data channel panics ends without the reply it would have sent. It is answered with 451
+// "Requested action aborted: local error in processing" (RFC 959, section 5.4, lists it among the replies
+// that may follow the 150), an ABOR sent during it gets its 226 after that, and the session goes on with
+// no transfer in progress, so a later ABOR is answered at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_whose_data_channel_panics_gets_451() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{PANICKING}-download.txt");
+    let (_seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+    client.send("ABOR").await;
+    client.command("NOOP", "200 Successfully did nothing").await;
+
+    release.send(()).unwrap();
+    assert_eq!(client.reply().await, "451 Requested action aborted: local error in processing");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+    client.command("ABOR", "226 Data channel already closed").await;
 }
 
 // A data connection whose TLS handshake fails cannot carry the transfer. RFC 959 section 5.4 lists 425

@@ -789,12 +789,47 @@ where
     };
 
     tokio::spawn(async move {
-        let queued = wait_for_command(&command_executor.logger, &mut data_cmd_rx).await;
+        let logger = command_executor.logger.clone();
+        let control_msg_tx = command_executor.control_msg_tx.clone();
+        let queued = wait_for_command(&logger, &mut data_cmd_rx).await;
         // Without a command, dropping the executor closes the data connection.
-        if let Some(queued) = queued {
-            command_executor.execute(queued, session_arc).await;
+        let Some(queued) = queued else {
+            return;
+        };
+        let id = queued.abort.id();
+        // The transfer runs in a task of its own, so that a panic in it ends only that task, and is
+        // answered here.
+        let transfer = tokio::spawn(command_executor.execute(queued, Arc::clone(&session_arc)));
+        let ended = transfer.await;
+        if let Err(err) = ended {
+            slog::error!(logger, "The data channel failed during a transfer: {:?}", err);
+            answer_failed_transfer(&session_arc, id, &control_msg_tx, &logger).await;
         }
     });
+}
+
+/// Answers the transfer `id`, whose data channel task failed, with 451, and the ABORs it received with
+/// their 226, unless it had already sent its final reply. The client would otherwise wait for the reply
+/// forever, and the session would take the transfer for one still in progress.
+async fn answer_failed_transfer<Storage, User>(session_arc: &SharedSession<Storage, User>, id: u64, tx: &Sender<ControlChanMsg>, logger: &slog::Logger)
+where
+    Storage: StorageBackend<User> + 'static,
+    Storage::Metadata: Metadata,
+    User: UserDetail + 'static,
+{
+    let aborts = session_arc.lock().await.end_transfer(id);
+    let Some(aborts) = aborts else {
+        return;
+    };
+    send_reply(
+        tx,
+        logger,
+        Reply::new(ReplyCode::LocalError, "Requested action aborted: local error in processing"),
+    )
+    .await;
+    for _ in 0..aborts {
+        send_reply(tx, logger, abor_reply()).await;
+    }
 }
 
 use std::time::Duration;
