@@ -465,6 +465,14 @@ where
                                 (std::mem::take(&mut session.replies_first), told, after_transfer)
                             };
                             let replies = replies_first.into_iter().chain(std::iter::once(reply)).chain(replies_after);
+                            // A handler's `Session::when_reply_written` is told only here, after its reply is
+                            // written, and for a reply held until the transfer ends, only once that is written
+                            // too: a passive port's wait runs from then. No test tells this from a signal given
+                            // as the handler returns. A reply is held only when the client opens a transfer's
+                            // data connection while the PASV or EPSV is handled, a race a test cannot set up;
+                            // for a reply written at once, a signal given before the write would come only the
+                            // write's duration early, too little for a test to see. The unit tests of the
+                            // passive commands pin that the wait runs from the signal, not when it is given.
                             if after_transfer {
                                 replies_after_transfer.extend(replies);
                                 told_after_transfer.extend(told);
@@ -562,8 +570,8 @@ fn answered_during_a_transfer(incoming: &Result<Event, ControlChanError>) -> boo
 /// The most commands read during a transfer that wait for its end. Once that many wait, the control
 /// connection is read no further until the transfer has ended and they are handled: a client that keeps
 /// sending fills its connection's buffers, not the server's memory. An ABOR it sends behind them is read
-/// only then, and finds no transfer to abort. A client that pipelines a few commands behind a transfer, as
-/// lftp does with the PASV of its next transfer, stays well below it.
+/// only then, and finds no transfer to abort. A client that pipelines a few commands behind a transfer,
+/// such as the PASV of its next transfer, stays well below it.
 const HELD_COMMANDS: usize = 16;
 
 /// Tells if nothing is to be read behind `held`, a command held until the transfer ends: the end of the

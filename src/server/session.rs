@@ -238,7 +238,10 @@ where
     }
 
     /// Completes once the reply of the command being handled is written, or once it never will be, as
-    /// the control loop ends: called from the command's handler, before it returns that reply.
+    /// the control loop ends: called from the command's handler, before it returns that reply. The loop
+    /// tells it after the write, after the transfer's replies for a reply it holds until the transfer ends;
+    /// no test reaches the difference from telling it as the handler returns, as the loop says where it
+    /// tells it.
     pub(crate) fn when_reply_written(&mut self) -> oneshot::Receiver<()> {
         let (written, when_written) = oneshot::channel();
         self.reply_written.push(written);

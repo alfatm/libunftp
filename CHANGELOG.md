@@ -46,8 +46,12 @@
   other command, `NOOP`, `QUIT`, `PASV`, `EPSV`, `PORT` and `STAT` with a path (a listing RFC 959 gives between
   transfers) included, is answered after the transfer's final reply, in the order the client sent it. The control
   connection is read on meanwhile, so an `ABOR` sent behind such a command, or behind the reply of a command sent
-  before the transfer that arrives during it (a slow `SIZE` pipelined with a `RETR`), aborts the transfer at once:
-  the transfer's `426` and the `ABOR`'s `226` come first, then the replies held for after the transfer. Up to 16
+  before the transfer that arrives during it (a slow `SIZE` pipelined with a `RETR`), aborts the transfer at once.
+  `ABOR` and `STAT` without a path are answered ahead of the commands held so and of the replies held for after the
+  transfer, out of the order the client sent them in: `PASV` then `ABOR` during a download gets `426`, `226`, then
+  `227`. RFC 959 (section 5.4) has a client wait for each reply before its next command, and makes `ABOR`, `STAT`
+  and `QUIT` the commands it may send during a transfer; a client that pipelines behind a transfer anyway gets the
+  abort it asks for rather than having it wait behind commands that cannot run until the transfer ends. Up to 16
   commands wait so; behind them the connection is read only once the transfer has ended and they are answered, so
   a client that keeps sending fills its connection's buffers rather than the server's memory, and an `ABOR` it
   sends behind them finds no transfer to abort. A client that closes the control connection behind a `QUIT` still
