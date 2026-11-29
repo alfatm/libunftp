@@ -376,22 +376,22 @@ impl DataConnectionCloser {
 }
 
 /// How long a transfer waits, before it calls the storage backend, for the backend call of an earlier
-/// transfer that ABOR aborted to end. That call's next write to the closed data connection fails, so a
-/// backend that is still writing ends well within this; one that holds the call without writing, such
-/// as a large listing being built or a download waiting on its source, is cancelled once it runs out.
-/// A session so runs at most one backend call for its transfer and one ending after an ABOR, however
-/// many transfers the client aborts, and a backend that serves one call at a time per session (one
-/// connection to a remote server) is free for the next transfer.
+/// transfer that ABOR or a stall cut short to end. That call's next write to the closed data connection
+/// fails, so a backend that is still writing ends well within this; one that holds the call without
+/// writing, such as a large listing being built or a download waiting on its source, is cancelled once it
+/// runs out. A session so runs at most one backend call for its transfer and one ending after it was cut
+/// short, however many transfers the client aborts or lets stall, and a backend that serves one call at a
+/// time per session (one connection to a remote server) is free for the next transfer.
 const ABORTED_CALL_GRACE: Duration = Duration::from_secs(5);
 
-/// The storage backend call of a download or a listing that ABOR aborted, still running in its task
-/// after the client was answered. Dropping it cancels the call.
+/// The storage backend call of a download or a listing that ABOR or a stall cut short, still running in
+/// its task after the client was answered. Dropping it cancels the call.
 struct AbortedBackendCall {
     cancel: tokio::task::AbortHandle,
     ended: Pin<Box<dyn Future<Output = ()> + Send>>,
-    /// When the grace for the call runs out: [`ABORTED_CALL_GRACE`] after ABOR detached it. A transfer
-    /// that ABOR aborts while it waits for the call puts the call back with this deadline, so aborting
-    /// transfer after transfer does not extend the grace.
+    /// When the grace for the call runs out: [`ABORTED_CALL_GRACE`] after ABOR or a stall detached it. A
+    /// transfer that ABOR aborts while it waits for the call puts the call back with this deadline, so
+    /// aborting transfer after transfer does not extend the grace.
     deadline: tokio::time::Instant,
 }
 
@@ -407,7 +407,7 @@ impl AbortedBackendCall {
     }
 }
 
-/// How waiting for the backend call of an earlier aborted transfer ended.
+/// How waiting for the backend call of an earlier transfer that ABOR or a stall cut short ended.
 #[derive(Debug, PartialEq, Eq)]
 enum Settled {
     /// No call is left: it ended, was cancelled, or there was none.
@@ -422,8 +422,8 @@ impl Drop for AbortedBackendCall {
     }
 }
 
-/// Where a session keeps the backend call its last aborted download or listing left running, shared by
-/// the session's data connections and its control loop.
+/// Where a session keeps the backend call its last download or listing that ABOR or a stall cut short
+/// left running, shared by the session's data connections and its control loop.
 #[derive(Clone, Default)]
 pub(crate) struct AbortedBackendCalls(Arc<std::sync::Mutex<Option<AbortedBackendCall>>>);
 
@@ -465,7 +465,7 @@ impl AbortedBackendCalls {
         if ended.is_err() {
             slog::warn!(
                 logger,
-                "The storage backend did not end the call of an aborted transfer within {}; cancelling it",
+                "The storage backend did not end the call of a transfer cut short by ABOR or a stall within {}; cancelling it",
                 HumanDuration(ABORTED_CALL_GRACE)
             );
             call.cancel.abort();

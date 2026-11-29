@@ -105,14 +105,18 @@
   connection closed; one that sent `AUTH TLS` and then nothing kept its session open for good, as the idle session
   timeout does not run during the handshake.
 - libunftp: Add `ServerBuilder::data_stall_timeout`, how long a transfer may go on with no byte moving on its data
-  connection, in either direction (5 minutes, vsftpd's `data_connection_timeout`). A `RETR`, `STOR`, `APPE`, `STOU`,
-  `LIST`, `NLST` or `MLSD` that stalls so, under TLS too, is answered `426 Data connection stalled; transfer
-  aborted` and its data connection closed, whatever the storage backend makes of it. A download whose client
-  stopped reading, or an upload whose client sent nothing, held the transfer, and the session, open for good,
-  since a transfer in progress holds off the idle session timeout. The time the backend takes without moving a
-  byte, such as to build a listing, counts as a stall.
+  connection, in either direction (5 minutes, vsftpd's `data_connection_timeout`; `Duration::MAX` turns it off).
+  The time the storage backend takes without writing or reading, such as to build a listing or to open a remote
+  source, counts as a stall. A `RETR`, `LIST`, `NLST` or `MLSD` that stalls, under TLS too, is answered
+  `426 Data connection stalled; transfer aborted` and its data connection closed at once. A `STOR`, `APPE` or
+  `STOU` that stalls has its data connection closed at the backend's next read, which fails, and gets the same
+  `426` once the backend returns, whatever it makes of the failure; one whose backend reads no more, as when it
+  has read to EOF and is storing the file, keeps its result. A download whose client stopped reading, or an
+  upload whose client sent nothing, held the transfer, and the session, open for good, since a transfer in
+  progress holds off the idle session timeout.
 - unftp-core: Document that a stalled transfer's reads in `StorageBackend::put`, and writes in `get_into`, fail
-  with `TimedOut`, and that the server answers it with `426` whatever the backend returns.
+  with `TimedOut`, that the time the backend spends without reading or writing counts toward the stall, and that
+  the server answers it with `426` whatever the backend returns.
 
 ### libunftp 0.25.1
 

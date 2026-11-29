@@ -326,9 +326,14 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// the client hangs up, and this method's result is not used. Before the session's next transfer,
     /// the call is awaited until 5 seconds after the `ABOR`, so that a backend ending on that failed
     /// write can clean up, then cancelled (its future dropped); the session's control connection
-    /// closing cancels it too. A download that moves no byte on its data connection for the server's
-    /// data stall timeout, as when the client stops reading, ends the same way, answered `426`, except
-    /// that the writes fail with [`std::io::ErrorKind::TimedOut`].
+    /// closing cancels it too.
+    ///
+    /// A download that writes no byte to `output` for the server's data stall timeout ends the same
+    /// way, answered `426` and its call awaited until 5 seconds after the stall, except that the writes
+    /// fail with [`std::io::ErrorKind::TimedOut`]. The clock runs from the data connection's opening
+    /// and from each write that takes bytes, so it counts the time the client takes to read, as when
+    /// it stops reading, and the time this method takes before its first write or between two, such as
+    /// to open a remote source or to wait on one.
     async fn get_into<'a, P, W: ?Sized>(&self, user: &User, path: P, start_pos: u64, output: &'a mut W) -> Result<u64>
     where
         W: tokio::io::AsyncWrite + Unpin + Sync + Send,
@@ -375,10 +380,16 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// so one that arrives after `input` has reached EOF finds the upload finished, and the server
     /// answers it by what `put` returns.
     ///
-    /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte arrived on the
-    /// data connection for the server's data stall timeout, and the server has closed it. Discard
-    /// what was received, as after `ABOR`: every later read fails the same way, and the server
-    /// answers the upload with `426` whatever `put` returns.
+    /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte was read from
+    /// `input` for the server's data stall timeout, and the server has closed the data connection.
+    /// The clock runs from the data connection's opening and from each read that returns bytes, so
+    /// it counts the time this method spends without reading, such as writing to a slow destination,
+    /// as well as the time the client takes to send: bytes the client sent may still sit in the
+    /// socket's buffer. Discard what was received, as after `ABOR`: every later read fails the same
+    /// way, and the server answers the upload with `426` whatever `put` returns. The server tells
+    /// `input` of the stall only, so the data connection closes at the next read, and the `426` waits
+    /// for `put` to return. A `put` that reads no more after the stall, as one that has read to EOF
+    /// and is finishing its write, keeps its result: the server answers it by what `put` returns.
     ///
     /// A read that fails otherwise, as when the connection is reset, carries the data connection's
     /// error; return an error then, and the server answers with its kind's reply.

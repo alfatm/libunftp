@@ -675,12 +675,21 @@ where
     /// `data_connection_timeout` and about as long as lftp and rclone wait on a silent data connection.
     ///
     /// The clock starts once the data connection is open, after its TLS handshake under `PROT P`, and
-    /// restarts with each byte the storage backend sends or receives; the time the backend takes without
-    /// moving any, such as to build a listing, counts too. A transfer that stalls is answered
-    /// `426 Data connection stalled; transfer aborted` and its data connection closed, whatever the backend
-    /// makes of it: its reads, or its writes, fail with [`std::io::ErrorKind::TimedOut`] from then on. A
-    /// transfer in progress holds off the [idle session timeout](Self::idle_session_timeout), so without
+    /// restarts with each write of the storage backend that takes bytes, or each of its reads that
+    /// returns some; the time the backend takes without writing or reading, such as to build a listing,
+    /// to open a remote source, or to store what it read, counts too.
+    ///
+    /// A download or a listing that stalls is answered `426 Data connection stalled; transfer aborted`
+    /// and its data connection closed at once; the backend's writes fail with
+    /// [`std::io::ErrorKind::TimedOut`] from then on. An upload that stalls has its data connection
+    /// closed at the backend's next read, which fails so, as does every read after it, and is answered
+    /// the same `426` once the backend returns, whatever it makes of the failure. An upload whose backend
+    /// reads no more after the stall, as one that has read to EOF and is storing it, keeps its result.
+    ///
+    /// A transfer in progress holds off the [idle session timeout](Self::idle_session_timeout), so without
     /// this bound a client that stopped reading a download kept its session open for good.
+    /// [`Duration::MAX`] turns the bound off; [`Duration::ZERO`] cuts a transfer short as soon as its data
+    /// connection is open and the backend waits on anything.
     ///
     /// # Example
     ///
