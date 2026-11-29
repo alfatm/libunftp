@@ -149,6 +149,11 @@ fn take_probe(path: &Path) -> Probe {
     PROBES.lock().unwrap().remove(&name).unwrap_or_else(|| panic!("no probe for {name}"))
 }
 
+/// Tells if the backend has not started a transfer of the file `name`, whose probe is still registered.
+fn untouched(name: &str) -> bool {
+    PROBES.lock().unwrap().contains_key(name)
+}
+
 /// Waits until `release` fires, and reports to `seen` if it is polled more than once meanwhile.
 async fn hold(release: oneshot::Receiver<()>, seen: &mpsc::UnboundedSender<Seen>) {
     let mut release = release;
@@ -552,9 +557,10 @@ async fn second_abor_during_retr_is_answered_after_the_transfer() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
-// An ABOR right behind STOR reaches the data channel after the STOR, so it aborts the upload, and the 150
-// is followed by the 426 and the 226.
-#[tokio::test(flavor = "current_thread")]
+// An ABOR right behind STOR aborts the upload whether it arrives before the server has taken the data
+// connection the client opened or after: the 150 is followed by the 426 and the 226, and no other reply.
+// The backend either never sees the upload or sees its read fail.
+#[tokio::test(flavor = "multi_thread")]
 async fn abor_right_after_stor_aborts_it() {
     initialize();
     let mut client = Client::login().await;
@@ -567,8 +573,34 @@ async fn abor_right_after_stor_aborts_it() {
     assert_eq!(client.reply().await, "150 Ready to receive data");
     assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
-    assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
-    drop(data);
+    client.command("NOOP", "200 Successfully did nothing").await;
+    if !untouched(&name) {
+        assert_eq!(seen.try_recv().ok(), Some(Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted))));
+    }
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+}
+
+// ABOR between the 150 of a transfer command and the opening of its data connection: the transfer never
+// starts, and ends abnormally, so the 150 is followed at once by the 426 and the 226 (RFC 959, section
+// 4.1.3). The data connection the client opens afterwards is closed without the backend seeing the
+// upload, and no other reply follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_before_the_data_connection_is_opened_cancels_the_transfer() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{WATCHED}-aborted-before-connect.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    client.send("ABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+    client.command("NOOP", "200 Successfully did nothing").await;
+    assert!(untouched(&name), "the backend saw the aborted upload");
 }
 
 // APPE appends at the current size of the file, and starts a new file only when there is none. A
