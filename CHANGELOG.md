@@ -43,9 +43,14 @@
   data connection waits for a command.
 - libunftp: While a transfer's data connection is open, answer only `ABOR` and `STAT` without a path at once; any
   other command, `NOOP`, `QUIT`, `PASV`, `EPSV`, `PORT` and `STAT` with a path (a listing RFC 959 gives between
-  transfers) included, is answered after the transfer's final reply, in the order the client sent it, and the control
-  connection is not read further until then. An `ABOR` sent behind such a command is read only after the transfer
-  ends, so it finds nothing to abort.
+  transfers) included, is answered after the transfer's final reply, in the order the client sent it. The control
+  connection is read on meanwhile, so an `ABOR` sent behind such a command, or behind the reply of a command sent
+  before the transfer that arrives during it (a slow `SIZE` pipelined with a `RETR`), aborts the transfer at once:
+  the transfer's `426` and the `ABOR`'s `226` come first, then the replies held for after the transfer. Up to 16
+  commands wait so; behind them the connection is read only once the transfer has ended and they are answered, so
+  a client that keeps sending fills its connection's buffers rather than the server's memory, and an `ABOR` it
+  sends behind them finds no transfer to abort. A client that closes the control connection behind a `QUIT` still
+  gets the transfer's reply and the `221`.
 - libunftp: `ABOR` aborts a running `RETR`, `LIST`, `NLST` or `MLSD` as it aborts an upload: the data connection is
   closed, the transfer is answered with `426` and the `ABOR` with `226` (RFC 959, section 4.1.3), at once. The
   transfer's own `226` used to come, before the `ABOR`'s, only once the backend had sent everything. The client is

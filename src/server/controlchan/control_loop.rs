@@ -300,77 +300,86 @@ where
         // The control channel event loop
         slog::info!(logger, "Starting control loop");
         let _cancel_aborted_call = CancelAbortedCallOnExit(aborted_calls);
-        // A command read while a transfer is in progress that would be answered before the transfer, out
-        // of the order the client sent them in, waits here until the transfer's final reply is written.
-        // While one waits, the control connection is not read, so nothing more is buffered, and an ABOR
-        // the client sent behind the command is read only once the transfer has ended: it cannot abort
-        // the transfer, and gets the 226 of an ABOR with no transfer in progress.
-        let mut held: Option<Result<Event, ControlChanError>> = None;
+        // The commands read while a transfer is in progress that would be answered before the transfer,
+        // out of the order the client sent them in, in the order they were read. They wait here until the
+        // transfer's final reply is written, and are then handled one a round, as if read then; the end of
+        // the control connection read behind them waits its turn too. The control connection is read on
+        // meanwhile, so that an ABOR or a STAT sent behind them is answered at once, until
+        // `HELD_COMMANDS` wait or the last one read is one after which nothing more is read.
+        let mut held: VecDeque<Result<Event, ControlChanError>> = VecDeque::new();
         // The replies to a command read while a transfer command waited for its data connection, when the
         // client opened the connection while the command was handled. They are written after the
         // transfer's final reply and the ABORs' 226, as if the command had been read during the transfer,
-        // and, as while a command is held, the control connection is not read until then, so an ABOR
-        // behind the command is read only after the transfer too. A command whose handler answers later,
-        // through the control channel's messages (SIZE, MDTM and the like), is caught as its reply
-        // arrives: every command read during a transfer but ABOR and STAT without a path waits for the
-        // transfer's end, and those two are answered by their handlers, so a reply that arrives as a
-        // message during a transfer belongs to a command read before the transfer started. For one read
-        // while the transfer command waited for its data connection, that is the order the client sent
-        // them in. One the client sent before the transfer command, such as a slow SIZE pipelined with a
-        // RETR, should be answered before the 150, and is answered after the 226 instead.
+        // and before the replies to the commands held meanwhile, which were read after it. A command whose
+        // handler answers later, through the control channel's messages (SIZE, MDTM and the like), is
+        // caught as its reply arrives: every command read during a transfer but ABOR and STAT without a
+        // path waits for the transfer's end, and those two are answered by their handlers, so a reply that
+        // arrives as a message during a transfer belongs to a command read before the transfer started.
+        // For one read while the transfer command waited for its data connection, that is the order the
+        // client sent them in. One the client sent before the transfer command, such as a slow SIZE
+        // pipelined with a RETR, should be answered before the 150, and is answered after the 226 instead.
         let mut replies_after_transfer: Vec<Reply> = Vec::new();
         // The messages the last command's handler left for the loop in the session, handled one a round
         // before anything else, as a message the handler had sent through the control channel would be.
         let mut handler_msgs: VecDeque<ControlChanMsg> = VecDeque::new();
         loop {
             let handler_msg = handler_msgs.pop_front();
-            let release_held = match held {
-                Some(_) if handler_msg.is_none() => !shared_session.lock().await.transfer_in_progress(),
-                _ => false,
-            };
             // The transfer that waited for its data connection as the command handled in this round was read.
             let mut queued_at_read: Option<u64> = None;
+            // The first held command, once no transfer is in progress any more.
+            let mut released: Option<Result<Event, ControlChanError>> = None;
+            if handler_msg.is_none() && !held.is_empty() {
+                let mut session = shared_session.lock().await;
+                let release = held
+                    .front()
+                    .is_some_and(|first| !session.transfer_in_progress() || answered_during_a_transfer(first));
+                if release {
+                    released = held.pop_front();
+                    queued_at_read = released.as_ref().and_then(|incoming| admit(&mut session, incoming));
+                }
+            }
             let incoming = if handler_msg.is_some() {
                 handler_msg.map(|msg| Ok(Event::InternalMsg(msg)))
-            } else if release_held {
-                held.take()
+            } else if released.is_some() {
+                released
             } else {
                 let mut timeout_delay = Box::pin(tokio::time::sleep(idle_session_timeout));
+                let read_on = held.len() < HELD_COMMANDS && !held.back().is_some_and(ends_reading);
                 tokio::select! {
                     // A transfer's reply already waiting goes out before a command read at the same
                     // moment is handled, as the command may well have been sent after the reply's
                     // transfer ended.
                     biased;
                     Some(msg) = control_msg_rx.recv() => Some(Ok(Event::InternalMsg(msg))),
-                    cmd = command_source.next(), if held.is_none() && replies_after_transfer.is_empty() => {
+                    cmd = command_source.next(), if read_on => {
                         match cmd {
                             Some(cmd_result) => {
                                 let incoming = cmd_result.flatten().map(Event::Command);
                                 let mut session = shared_session.lock().await;
-                                if !answered_during_a_transfer(&incoming) && session.transfer_in_progress() {
-                                    held = Some(incoming);
+                                // Held when commands read before it are, too, so that it keeps its place.
+                                let hold = match session.transfer_in_progress() {
+                                    true => !answered_during_a_transfer(&incoming),
+                                    false => !held.is_empty(),
+                                };
+                                if hold {
+                                    held.push_back(incoming);
                                     None
                                 } else {
-                                    queued_at_read = session.queued_transfer_id();
-                                    // QUIT is answered at once when no transfer is in progress (RFC 959,
-                                    // section 4.1.1). A transfer command still waiting for its data
-                                    // connection then never starts: it ends abnormally, with 426 before
-                                    // the 221, and a data connection opened for it later is closed. Done
-                                    // under the lock that found no transfer in progress, so the data
-                                    // connection cannot open in between and leave the transfer running
-                                    // under a closed session.
-                                    if matches!(incoming, Ok(Event::Command(Command::Quit))) {
-                                        let cancelled = session.cancel_queued_transfer();
-                                        if cancelled {
-                                            session.replies_first.push(transfer_aborted_reply());
-                                        }
-                                    }
+                                    queued_at_read = admit(&mut session, &incoming);
                                     Some(incoming)
                                 }
                             }
-                            None => {
+                            None if held.is_empty() => {
                                 slog::info!(logger, "Control connection was closed.");
                                 Some(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)))
+                            }
+                            // A client may send QUIT during a transfer and close its end of the control
+                            // connection at once, waiting for the replies: the session ends once the
+                            // commands held before the end have been answered.
+                            None => {
+                                slog::info!(logger, "Control connection was closed; answering the commands held until the transfer ends first.");
+                                held.push_back(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)));
+                                None
                             }
                         }
                     },
@@ -530,10 +539,53 @@ where
 /// where a client reading replies in order takes it for that final reply. That holds for STAT with a
 /// path too, the listing RFC 959 gives "between file transfers", for NOOP, a keep-alive whose reply does
 /// not matter while the transfer itself keeps the connection busy, and for QUIT, after which the
-/// connection is to stay open for the transfer's reply (RFC 959, section 4.1.1). An ABOR sent behind a
-/// held command is read only after the transfer ends, so it finds nothing to abort.
+/// connection is to stay open for the transfer's reply (RFC 959, section 4.1.1). ABOR and STAT are
+/// answered at once behind held commands too, ahead of them: the ABOR's 226 follows the 426 of the
+/// transfer it aborts, and the replies to the commands held before it come after that.
 fn answered_during_a_transfer(incoming: &Result<Event, ControlChanError>) -> bool {
     matches!(incoming, Ok(Event::Command(Command::Abor | Command::Stat { path: None })))
+}
+
+/// The most commands read during a transfer that wait for its end. Once that many wait, the control
+/// connection is read no further until the transfer has ended and they are handled: a client that keeps
+/// sending fills its connection's buffers, not the server's memory. An ABOR it sends behind them is read
+/// only then, and finds no transfer to abort. A client that pipelines a few commands behind a transfer, as
+/// lftp does with the PASV of its next transfer, stays well below it.
+const HELD_COMMANDS: usize = 16;
+
+/// Tells if nothing is to be read behind `held`, a command held until the transfer ends: the end of the
+/// control connection, an error whose reply closes it, and AUTH, which the client's TLS handshake follows
+/// once it is answered.
+fn ends_reading(held: &Result<Event, ControlChanError>) -> bool {
+    match held {
+        Ok(Event::Command(Command::Auth { .. })) | Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)) => true,
+        Ok(_) => false,
+        Err(err) => closes_connection(err),
+    }
+}
+
+/// Readies the session for `incoming`, which the loop handles next, under the lock that found it is not to
+/// wait for a transfer's end, and returns the transfer that waits for its data connection, if any.
+///
+/// QUIT is answered at once when no transfer is in progress (RFC 959, section 4.1.1). A transfer command
+/// still waiting for its data connection then never starts: it ends abnormally, with 426 before the 221,
+/// and a data connection opened for it later is closed. Done under the lock that found no transfer in
+/// progress, so the data connection cannot open in between and leave the transfer running under a closed
+/// session.
+fn admit<Storage, User>(session: &mut Session<Storage, User>, incoming: &Result<Event, ControlChanError>) -> Option<u64>
+where
+    User: UserDetail + 'static,
+    Storage: StorageBackend<User> + 'static,
+    Storage::Metadata: Metadata,
+{
+    let queued = session.queued_transfer_id();
+    if matches!(incoming, Ok(Event::Command(Command::Quit))) {
+        let cancelled = session.cancel_queued_transfer();
+        if cancelled {
+            session.replies_first.push(transfer_aborted_reply());
+        }
+    }
+    queued
 }
 
 /// The reply to a storage backend's error: its kind's code, with the text the backend set
@@ -559,19 +611,23 @@ pub(crate) fn storage_error_reply(error: &Error) -> Reply {
 // gets the reply to be sent to the client and tells if the connection should be closed.
 fn handle_control_channel_error(logger: slog::Logger, error: ControlChanError) -> (Reply, bool) {
     slog::warn!(logger, "Control channel error: {:?}", error);
-    match error.kind() {
-        ControlChanErrorKind::UnknownCommand { .. } => (Reply::new(ReplyCode::CommandSyntaxError, "Command not implemented"), false),
-        ControlChanErrorKind::Utf8Error => (Reply::new(ReplyCode::CommandSyntaxError, "Invalid UTF8 in command"), true),
-        ControlChanErrorKind::InvalidCommand => (Reply::new(ReplyCode::ParameterSyntaxError, "Invalid Parameter"), false),
-        ControlChanErrorKind::CommandLineTooLong => (Reply::new(ReplyCode::CommandSyntaxError, "Command line too long"), true),
+    let reply = match error.kind() {
+        ControlChanErrorKind::UnknownCommand { .. } => Reply::new(ReplyCode::CommandSyntaxError, "Command not implemented"),
+        ControlChanErrorKind::Utf8Error => Reply::new(ReplyCode::CommandSyntaxError, "Invalid UTF8 in command"),
+        ControlChanErrorKind::InvalidCommand => Reply::new(ReplyCode::ParameterSyntaxError, "Invalid Parameter"),
+        ControlChanErrorKind::CommandLineTooLong => Reply::new(ReplyCode::CommandSyntaxError, "Command line too long"),
         // RFC 959, section 4.2: "421 Service not available, closing control connection. This may be a
         // reply to any command if the service knows it must shut down." 221 is the reply to QUIT.
-        ControlChanErrorKind::ControlChannelTimeout => (
-            Reply::new(ReplyCode::ServiceNotAvailable, "Session timed out. Closing control connection"),
-            true,
-        ),
-        _ => (Reply::new(ReplyCode::LocalError, "Unknown internal server error, please try again later"), true),
-    }
+        ControlChanErrorKind::ControlChannelTimeout => Reply::new(ReplyCode::ServiceNotAvailable, "Session timed out. Closing control connection"),
+        _ => Reply::new(ReplyCode::LocalError, "Unknown internal server error, please try again later"),
+    };
+    (reply, closes_connection(&error))
+}
+
+/// Tells if the reply to `error` closes the control connection: every error's does but an unknown command's
+/// and an invalid parameter's.
+fn closes_connection(error: &ControlChanError) -> bool {
+    !matches!(error.kind(), ControlChanErrorKind::UnknownCommand { .. } | ControlChanErrorKind::InvalidCommand)
 }
 
 #[derive(Debug)]

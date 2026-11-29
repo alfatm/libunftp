@@ -1212,6 +1212,106 @@ async fn a_reply_from_its_own_task_arriving_during_a_transfer_is_written_after_i
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
+// A reply held back until the transfer ends does not keep the control connection from being read: here the
+// reply to a SIZE sent before the RETR, whose slow lookup ends during the download, as when a client
+// pipelines the two. An ABOR sent then aborts the download at once: its 426 and the ABOR's 226 come first,
+// then SIZE's reply. The test learns that the server has made SIZE's reply, and so put it aside for after
+// the transfer, before it sends the ABOR.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_behind_a_reply_held_until_the_transfer_ends_aborts_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let download = format!("{HELD}-download-abor-behind-size.txt");
+    let (mut seen, release) = probe(&download);
+    let looked_up = format!("{SLOW_METADATA}-size-before-retr.txt");
+    let (mut looking_up, release_lookup) = probe(&looked_up);
+
+    let addr = client.pasv().await;
+    client.send(&format!("SIZE {looked_up}")).await;
+    assert_eq!(next(&mut looking_up).await, Seen::Started);
+    client.command(&format!("RETR {download}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+    release_lookup.send(()).unwrap();
+    assert_eq!(next(&mut looking_up).await, Seen::PolledWhileHeld);
+    assert_eq!(next(&mut looking_up).await, Seen::Answered);
+
+    client.send("ABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(client.reply().await, "550 File not found");
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+    release.send(()).unwrap();
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
+    assert_eq!(next(&mut seen).await, Seen::Wrote(Err(std::io::ErrorKind::ConnectionAborted)));
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// A command held until the transfer ends does not keep the control connection from being read either: an
+// ABOR sent behind a PASV held during a download aborts the download at once. The download's 426 and the
+// ABOR's 226 come first, then the PASV's 227, as the held PASV is handled once the transfer has ended, and
+// its data connection carries the next transfer.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_behind_a_command_held_until_the_transfer_ends_aborts_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-abor-behind-pasv.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    client.send("PASV\r\nABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    let next_addr = client.pasv_reply().await;
+    assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+    release.send(()).unwrap();
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
+    assert_eq!(next(&mut seen).await, Seen::Wrote(Err(std::io::ErrorKind::ConnectionAborted)));
+
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(tcp_pasv_connect(next_addr).await.unwrap()).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A client may send QUIT during a transfer and close its end of the control connection at once, waiting for
+// the replies. The server reads on during the transfer, so it reads the end of the connection then too, and
+// that end waits behind the QUIT: the transfer runs to its end and gets its reply, then the QUIT gets its own.
+// The STAT between them is answered during the transfer, and the server reads the end right after it, while
+// the test, which then lets the download end, is a round trip behind: a server that ended the session at the
+// end of the connection would almost always have ended it before the download's reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_and_the_end_of_the_control_connection_during_a_transfer_are_answered_after_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-quit-and-close.txt");
+    let (_seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    client.send("QUIT\r\nSTAT").await;
+    client.commands.shutdown().await.unwrap();
+    let mut status = client.reply().await;
+    assert!(status.starts_with("211-"), "unexpected reply to STAT {status:?}");
+    while !status.starts_with("211 ") {
+        status = client.reply().await;
+    }
+    release.send(()).unwrap();
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "221 Bye!");
+}
+
 // A command whose handler runs in the control loop and answers through a message to it, as CWD does (and
 // RMD, RNTO and QUIT), is answered even when another task's reply fills the control channel's one slot
 // while the handler runs: were the handler to send its message through the channel, it would wait for the
