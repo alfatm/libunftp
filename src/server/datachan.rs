@@ -395,6 +395,9 @@ async fn shutdown_output(output: &mut AbortableWriter, logger: &slog::Logger, co
             std::io::ErrorKind::NotConnected => {
                 slog::debug!(logger, "Output stream was already closed after {}: {:?}", command, err);
             }
+            std::io::ErrorKind::ConnectionAborted => {
+                slog::debug!(logger, "Output stream was closed by ABOR during the shutdown after {}: {:?}", command, err);
+            }
             _ => slog::warn!(logger, "Could not shutdown output stream after {}: {:?}", command, err),
         }
     }
@@ -500,20 +503,21 @@ where
 
         let start_time = Instant::now();
         let (mut output, closer) = abortable_writer(output);
-        let (storage, user, get_path) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone());
+        let (storage, user, get_path, logger) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone(), self.logger.clone());
+        // The shutdown runs under ABOR too: a TLS close_notify can wait on a client that reads no more.
         let get = async move {
             let result = storage.get_into((*user).as_ref().unwrap(), get_path, start_pos, &mut output).await;
-            (result, output)
+            shutdown_output(&mut output, &logger, "RETR").await;
+            result
         };
         let sent = until_sent_or_aborted(get, closer, abort, &self.aborted_calls).await;
-        let Some((result, mut output)) = sent else {
+        let Some(result) = sent else {
             // only register transfer errors for a single file transfer once
             if start_pos == 0 {
                 metrics::inc_transferred("retr", "client-interrupted");
             }
             return aborted_by_abor(&self.logger, "RETR", &path, start_time.elapsed());
         };
-        shutdown_output(&mut output, &self.logger, "RETR").await;
 
         let duration = start_time.elapsed();
         match result {
@@ -729,27 +733,30 @@ where
 
         let start_time = Instant::now();
         let (mut output, closer) = abortable_writer(output);
-        let (storage, user, list_path) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone());
+        let (storage, user, list_path, logger) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone(), self.logger.clone());
+        // The shutdown runs under ABOR too: a TLS close_notify can wait on a client that reads no more.
         let list = async move {
             let listed = match command {
                 ListCommand::List => storage.list_fmt((*user).as_ref().unwrap(), list_path).await,
                 ListCommand::Nlst => storage.nlst((*user).as_ref().unwrap(), list_path).await.map_err(nlst_failure),
             };
-            let sent = match listed {
-                Ok(mut cursor) => Ok(tokio::io::copy(&mut cursor, &mut output).await),
+            match listed {
+                Ok(mut cursor) => {
+                    let sent = tokio::io::copy(&mut cursor, &mut output).await;
+                    shutdown_output(&mut output, &logger, command.as_str()).await;
+                    Ok(sent)
+                }
                 Err(err) => Err(err),
-            };
-            (sent, output)
+            }
         };
         let listed = until_sent_or_aborted(list, closer, abort, &self.aborted_calls).await;
-        let Some((list_result, mut output)) = listed else {
+        let Some(list_result) = listed else {
             metrics::inc_transferred(command.as_lower_str(), "client-interrupted");
             return aborted_by_abor(&self.logger, command.as_str(), &path, start_time.elapsed());
         };
 
         match list_result {
             Ok(result) => {
-                shutdown_output(&mut output, &self.logger, command.as_str()).await;
                 let duration = start_time.elapsed();
 
                 match result {
@@ -813,10 +820,11 @@ where
 
         let start_time = Instant::now();
         let (mut output, closer) = abortable_writer(output);
-        let (storage, user, list_path) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone());
+        let (storage, user, list_path, logger) = (Arc::clone(&self.storage), Arc::clone(&self.user), path.clone(), self.logger.clone());
+        // The shutdown runs under ABOR too: a TLS close_notify can wait on a client that reads no more.
         let list = async move {
             let listed = storage.list((*user).as_ref().unwrap(), list_path).await;
-            let sent = match listed {
+            match listed {
                 Ok(files) => {
                     let mut buffer = String::new();
                     for file_info in files {
@@ -836,21 +844,21 @@ where
 
                     // Send the formatted data
                     let mut input = std::io::Cursor::new(buffer.into_bytes());
-                    Ok(tokio::io::copy(&mut input, &mut output).await)
+                    let sent = tokio::io::copy(&mut input, &mut output).await;
+                    shutdown_output(&mut output, &logger, "MLSD").await;
+                    Ok(sent)
                 }
                 Err(err) => Err(err),
-            };
-            (sent, output)
+            }
         };
         let listed = until_sent_or_aborted(list, closer, abort, &self.aborted_calls).await;
-        let Some((list_result, mut output)) = listed else {
+        let Some(list_result) = listed else {
             metrics::inc_transferred("mlsd", "client-interrupted");
             return aborted_by_abor(&self.logger, "MLSD", &path, start_time.elapsed());
         };
 
         match list_result {
             Ok(result) => {
-                shutdown_output(&mut output, &self.logger, "MLSD").await;
                 let duration = start_time.elapsed();
 
                 match result {
