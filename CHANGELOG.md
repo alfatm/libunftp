@@ -53,6 +53,13 @@
 - libunftp: Answer a `LIST`, `NLST` or `MLSD` whose listing cannot be sent in full after its `150`, such as one whose
   client closed the data connection, with `426 Connection closed; transfer aborted`. `LIST` and `NLST` sent no final
   reply, which left the client waiting, and `MLSD` answered `450`.
+- libunftp: Answer a command read while a transfer command waits for its data connection after the transfer's final
+  reply when the client opens the data connection while the command is handled, as a command read during the
+  transfer is; it was answered at once, ahead of the transfer's reply (a `227` to `PASV` before the `226`). `ABOR`
+  and `STAT` are still answered at once.
+- libunftp: `QUIT` sent while a transfer command waits for its data connection cancels that transfer, answered with
+  `426` before the `221`, rather than leaving it to start under a closed session if the data connection opened as
+  `QUIT` was handled.
 
 ### libunftp 0.25.1
 

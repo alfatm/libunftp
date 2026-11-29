@@ -70,6 +70,10 @@ const PANICKING: &str = "held-panicking";
 const BIG: &str = "big";
 const BIG_ENTRIES: usize = 80_000;
 
+/// `metadata` of a file whose name starts with this reports to the [`probe`] that it was called, then
+/// holds until the probe releases it, then finds no file.
+const SLOW_METADATA: &str = "slow-metadata";
+
 /// Opens the data connection at `addr` and secures it with TLS. The server takes the handshake only once
 /// it has the transfer command.
 async fn tls_pasv_connect(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
@@ -86,7 +90,7 @@ async fn tls_pasv_connect(addr: SocketAddr) -> tokio_rustls::client::TlsStream<T
 /// What a [`probe`] reports of the backend's work on a file.
 #[derive(Debug, PartialEq)]
 enum Seen {
-    /// `put` has read the first bytes, or `list` was called.
+    /// `put` has read the first bytes, or `list` or `metadata` was called.
     Started,
     /// `put`'s reader ended: with the number of bytes read at EOF, or with the kind of the read error.
     Ended(std::result::Result<u64, std::io::ErrorKind>),
@@ -197,8 +201,14 @@ impl StorageBackend<DefaultUser> for TestStorage {
     }
 
     async fn metadata<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P) -> Result<Self::Metadata> {
-        if file_name(path.as_ref()).starts_with(UNREADABLE) {
+        let name = file_name(path.as_ref());
+        if name.starts_with(UNREADABLE) {
             return Err(Error::from(ErrorKind::PermissionDenied));
+        }
+        if name.starts_with(SLOW_METADATA) {
+            let probe = take_probe(path.as_ref());
+            probe.seen.send(Seen::Started).unwrap();
+            hold(probe.release, &probe.seen).await;
         }
         Err(Error::from(ErrorKind::PermanentFileNotAvailable))
     }
@@ -817,6 +827,59 @@ async fn quit_during_a_transfer_is_answered_after_it() {
     assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
     assert_eq!(client.reply().await, "221 Bye!");
+}
+
+// A command read while a transfer command waits for its data connection is answered at once, unless the
+// client opens the data connection while the command is handled: the transfer is then in progress, and the
+// command's reply waits for the transfer's final reply, as the reply to a command read during the transfer
+// would. Here the backend holds MLST's metadata until the download has started. The control channel writes
+// the replies of one command before it takes up the end of a transfer, so an MLST reply written at once
+// would come first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_handled_as_the_data_connection_opens_is_answered_after_the_transfer() {
+    initialize();
+    let mut client = Client::login().await;
+    let download = format!("{HELD}-download-race.txt");
+    let (_seen, release) = probe(&download);
+    let looked_up = format!("{SLOW_METADATA}-race.txt");
+    let (mut looking_up, release_lookup) = probe(&looked_up);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {download}"), "150 Sending data").await;
+    client.send(&format!("MLST {looked_up}")).await;
+    assert_eq!(next(&mut looking_up).await, Seen::Started);
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    release_lookup.send(()).unwrap();
+    assert_eq!(next(&mut looking_up).await, Seen::PolledWhileHeld);
+    release.send(()).unwrap();
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "550 File not found");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// RFC 959, section 4.1.1: QUIT closes the session at once "if file transfer is not in progress". A transfer
+// command still waiting for its data connection then never starts: it gets 426 before the 221, and the
+// backend never sees it, even when the client opens the data connection afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_cancels_a_transfer_waiting_for_its_data_connection() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-quit-early.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    client.send("QUIT").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "221 Bye!");
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+    assert!(untouched(&name), "the backend saw the cancelled download");
 }
 
 // A NOOP sent during a transfer is answered after the transfer's final reply: answered at once, its 200 would

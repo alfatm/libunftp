@@ -199,6 +199,17 @@ where
         self.transfer.as_ref().is_some_and(|transfer| transfer.connected)
     }
 
+    /// The id of the transfer whose data connection is open, if any.
+    pub fn transfer_in_progress_id(&self) -> Option<u64> {
+        self.transfer.as_ref().filter(|transfer| transfer.connected).map(TransferHandle::id)
+    }
+
+    /// The id of the transfer command that waits for a data connection the client has not opened yet,
+    /// if any.
+    pub fn queued_transfer_id(&self) -> Option<u64> {
+        self.transfer.as_ref().filter(|transfer| !transfer.connected).map(TransferHandle::id)
+    }
+
     /// Hands `command` to the data connection `tx` sends to and registers it as the session's transfer,
     /// so that ABOR can reach it. Nothing is registered if the data connection is gone.
     pub fn queue_transfer(&mut self, tx: &Sender<QueuedCommand>, command: DataChanCmd) -> Result<(), TrySendError<QueuedCommand>> {

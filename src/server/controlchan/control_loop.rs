@@ -22,7 +22,7 @@ use crate::{
             middleware::ControlChanMiddleware,
             notify::EventDispatcherMiddleware,
         },
-        datachan::abor_reply,
+        datachan::{abor_reply, transfer_aborted_reply},
         failed_logins::FailedLoginsCache,
         ftpserver::options::{FtpsRequired, PassiveHost, SiteCommandHandler, SiteMd5},
         session::SharedSession,
@@ -297,11 +297,20 @@ where
         // of the order the client sent them in, waits here until the transfer's final reply is written.
         // While one waits, the control connection is not read, so nothing more is buffered.
         let mut held: Option<Result<Event, ControlChanError>> = None;
+        // The replies to a command read while a transfer command waited for its data connection, when the
+        // client opened the connection while the command was handled. They are written after the
+        // transfer's final reply and the ABORs' 226, as if the command had been read during the transfer,
+        // and, as while a command is held, the control connection is not read until then. A command whose
+        // handler answers later, through the control channel's messages (SIZE, MDTM and the like), is not
+        // caught by this: its reply is written as it arrives.
+        let mut replies_after_transfer: Vec<Reply> = Vec::new();
         loop {
             let release_held = match held {
                 Some(_) => !shared_session.lock().await.transfer_in_progress(),
                 None => false,
             };
+            // The transfer that waited for its data connection as the command handled in this round was read.
+            let mut queued_at_read: Option<u64> = None;
             let incoming = if release_held {
                 held.take()
             } else {
@@ -312,15 +321,29 @@ where
                     // transfer ended.
                     biased;
                     Some(msg) = control_msg_rx.recv() => Some(Ok(Event::InternalMsg(msg))),
-                    cmd = command_source.next(), if held.is_none() => {
+                    cmd = command_source.next(), if held.is_none() && replies_after_transfer.is_empty() => {
                         match cmd {
                             Some(cmd_result) => {
                                 let incoming = cmd_result.flatten().map(Event::Command);
-                                let waits = !answered_during_a_transfer(&incoming) && shared_session.lock().await.transfer_in_progress();
-                                if waits {
+                                let mut session = shared_session.lock().await;
+                                if !answered_during_a_transfer(&incoming) && session.transfer_in_progress() {
                                     held = Some(incoming);
                                     None
                                 } else {
+                                    queued_at_read = session.queued_transfer_id();
+                                    // QUIT is answered at once when no transfer is in progress (RFC 959,
+                                    // section 4.1.1). A transfer command still waiting for its data
+                                    // connection then never starts: it ends abnormally, with 426 before
+                                    // the 221, and a data connection opened for it later is closed. Done
+                                    // under the lock that found no transfer in progress, so the data
+                                    // connection cannot open in between and leave the transfer running
+                                    // under a closed session.
+                                    if matches!(incoming, Ok(Event::Command(Command::Quit))) {
+                                        let cancelled = session.cancel_queued_transfer();
+                                        if cancelled {
+                                            session.replies_first.push(transfer_aborted_reply());
+                                        }
+                                    }
                                     Some(incoming)
                                 }
                             }
@@ -349,8 +372,12 @@ where
             // command is handled in between.
             let (incoming, replies_after) = match incoming {
                 Some(Ok(Event::InternalMsg(ControlChanMsg::TransferEnded { id, reply }))) => {
-                    let aborts = shared_session.lock().await.end_transfer(id).unwrap_or(0);
-                    (Some(Ok(Event::InternalMsg(*reply))), vec![abor_reply(); aborts])
+                    let ended = shared_session.lock().await.end_transfer(id);
+                    let mut replies_after = vec![abor_reply(); ended.unwrap_or(0)];
+                    if ended.is_some() {
+                        replies_after.append(&mut replies_after_transfer);
+                    }
+                    (Some(Ok(Event::InternalMsg(*reply))), replies_after)
                 }
                 incoming => (incoming, Vec::new()),
             };
@@ -374,6 +401,10 @@ where
                     }
 
                     let auth_tls = matches!(event, Event::Command(Command::Auth { protocol: AuthParam::Tls }));
+                    // ABOR and STAT are answered during a transfer anyway, the TLS handshake follows the
+                    // reply to AUTH TLS at once, and QUIT cancelled the transfer it found waiting.
+                    let answered_anyway = auth_tls || matches!(event, Event::Command(Command::Abor | Command::Stat { .. } | Command::Quit));
+                    let waits_for_transfer = queued_at_read.filter(|_| !answered_anyway);
 
                     // TODO: Handle Event::InternalMsg(InternalMsg::PlaintextControlChannel)
 
@@ -388,9 +419,18 @@ where
                                         ..
                                     }
                                 );
-                            let replies_first = std::mem::take(&mut shared_session.lock().await.replies_first);
+                            let (replies_first, connected_since) = {
+                                let mut session = shared_session.lock().await;
+                                let connected_since = waits_for_transfer.is_some() && session.transfer_in_progress_id() == waits_for_transfer;
+                                (std::mem::take(&mut session.replies_first), connected_since)
+                            };
                             let replies = replies_first.into_iter().chain(std::iter::once(reply)).chain(replies_after);
-                            reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await.map(|()| start_tls)
+                            if connected_since {
+                                replies_after_transfer.extend(replies);
+                                Ok(start_tls)
+                            } else {
+                                reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await.map(|()| start_tls)
+                            }
                         }
                     };
 
