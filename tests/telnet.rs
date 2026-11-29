@@ -39,7 +39,8 @@ async fn start_server(addr: &'static str, ftps: bool) {
     }
     tokio::spawn(builder.build().unwrap().listen(addr));
     for _ in 0..50 {
-        if TcpStream::connect(addr).await.is_ok() {
+        let connected = TcpStream::connect(addr).await;
+        if connected.is_ok() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
