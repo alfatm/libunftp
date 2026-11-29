@@ -374,22 +374,24 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// cut short.
     ///
     /// A read that fails with [`std::io::ErrorKind::ConnectionAborted`] means that the transfer did
-    /// not finish: the client sent `ABOR`, or the network aborted the connection. Discard what was
-    /// received then. After `ABOR` every later read fails the same way, and the server answers the
-    /// upload with `426` whatever `put` returns. `ABOR` reaches the upload only through `input`,
-    /// so one that arrives after `input` has reached EOF finds the upload finished, and the server
-    /// answers it by what `put` returns.
+    /// not finish: the client sent `ABOR`, or the network aborted the connection. What was received
+    /// before is not the whole file: a backend may keep it, as a partial file that a later `REST` and
+    /// `STOR` resume, or discard it. After `ABOR` every later read fails the same way, and the server
+    /// answers the upload with `426` whatever `put` returns. `ABOR` reaches the upload only through
+    /// `input`, so one that arrives after `input` has reached EOF finds the upload finished, and the
+    /// server answers it by what `put` returns.
     ///
     /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte was read from
     /// `input` for the server's data stall timeout, and the server has closed the data connection.
     /// The clock runs from the data connection's opening and from each read that returns bytes, so
     /// it counts the time this method spends without reading, such as writing to a slow destination,
     /// as well as the time the client takes to send: bytes the client sent may still sit in the
-    /// socket's buffer. Discard what was received, as after `ABOR`: every later read fails the same
-    /// way, and the server answers the upload with `426` whatever `put` returns. The server tells
-    /// `input` of the stall only, so the data connection closes at the next read, and the `426` waits
-    /// for `put` to return. A `put` that reads no more after the stall, as one that has read to EOF
-    /// and is finishing its write, keeps its result: the server answers it by what `put` returns.
+    /// socket's buffer. The transfer did not finish, as after `ABOR`, and what was received may be kept
+    /// or discarded alike: every later read fails with `TimedOut`, and the server answers the upload
+    /// with `426` whatever `put` returns. The server tells `input` of the stall only, so the data
+    /// connection closes at the next read, and the `426` waits for `put` to return. A `put` that reads
+    /// no more after the stall, as one that has read to EOF and is finishing its write, keeps its
+    /// result: the server answers it by what `put` returns.
     ///
     /// A read that fails otherwise, as when the connection is reset, carries the data connection's
     /// error; return an error then, and the server answers with its kind's reply.

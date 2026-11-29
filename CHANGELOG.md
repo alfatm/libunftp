@@ -12,7 +12,8 @@
   arrives in the same read; previously only a buffered line without a newline was rejected.
 - unftp-core: Document what `StorageBackend::put` receives: the meaning of `start_pos` for `STOR`,
   `REST` and `APPE`, that the file ends at the last byte written, the `ConnectionAborted` read error
-  that tells an unfinished upload (`ABOR`, or a network abort) from a finished one, and the
+  that tells an unfinished upload (`ABOR`, or a network abort) from a finished one, whose bytes a
+  backend may keep, as a partial file a later `REST` resumes, or discard, and the
   `UnexpectedEof` an FTPS upload closed without TLS `close_notify` ends with. Document that `StorageBackend::metadata` answers a missing file with
   `PermanentFileNotAvailable` and nothing else, because `APPE` writes from offset 0 on that kind.
 - unftp-sbe-fs: `metadata` answers `PermanentFileNotAvailable` only for a path that names nothing;
