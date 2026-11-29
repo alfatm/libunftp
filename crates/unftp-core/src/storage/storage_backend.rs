@@ -248,14 +248,17 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// Returns the entries in the directory at `path`.
     ///
     /// When the client aborts a `LIST`, `NLST` or `MLSD` with `ABOR`, the server answers it at once and
-    /// does not use this method's result; its call is awaited for up to 5 seconds before the session's
-    /// next transfer, then cancelled (its future dropped).
+    /// does not use this method's result; before the session's next transfer, its call is awaited until
+    /// 5 seconds after the `ABOR`, then cancelled (its future dropped); the session's control connection
+    /// closing cancels it too.
     async fn list<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P) -> Result<Vec<Fileinfo<std::path::PathBuf, Self::Metadata>>>
     where
         <Self as StorageBackend<User>>::Metadata: Metadata;
 
     /// Formats the directory entries using the long-listing format produced by [`Fileinfo`], with
     /// each entry followed by CRLF.
+    ///
+    /// Called for `LIST`; on `ABOR` its call is awaited and cancelled as [`list`](Self::list) describes.
     #[allow(clippy::type_complexity)]
     async fn list_fmt<P>(&self, user: &User, path: P) -> std::result::Result<std::io::Cursor<Vec<u8>>, Error>
     where
@@ -289,7 +292,7 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// Returns an `NLST` listing containing only each entry's basename, with entries separated by
     /// CRLF. A storage error from [`list`](Self::list) is carried inside the I/O error, and the
     /// server answers `NLST` with that error's reply, as it answers `LIST`; any other I/O error is
-    /// answered `550`.
+    /// answered `550`. On `ABOR` its call is awaited and cancelled as [`list`](Self::list) describes.
     #[allow(clippy::type_complexity)]
     async fn nlst<P>(&self, user: &User, path: P) -> std::result::Result<std::io::Cursor<Vec<u8>>, std::io::Error>
     where
@@ -319,10 +322,10 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// When the client aborts the download with `ABOR`, the server closes the data connection and
     /// answers the client at once, without waiting for this method to return: from then on every
     /// write to `output` fails with [`std::io::ErrorKind::ConnectionAborted`], as a write fails when
-    /// the client hangs up, and this method's result is not used. The call is awaited for up to 5
-    /// seconds before the session's next transfer, so that a backend ending on that failed write can
-    /// clean up, then cancelled (its future dropped); the session's control connection closing
-    /// cancels it too.
+    /// the client hangs up, and this method's result is not used. Before the session's next transfer,
+    /// the call is awaited until 5 seconds after the `ABOR`, so that a backend ending on that failed
+    /// write can clean up, then cancelled (its future dropped); the session's control connection
+    /// closing cancels it too.
     async fn get_into<'a, P, W: ?Sized>(&self, user: &User, path: P, start_pos: u64, output: &'a mut W) -> Result<u64>
     where
         W: tokio::io::AsyncWrite + Unpin + Sync + Send,
