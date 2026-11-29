@@ -59,8 +59,6 @@ pub(crate) fn try_port_range(local_addr: SocketAddr, passive_ports: RangeInclusi
     socket
 }
 
-// modifies the session by adding channels that are used to communicate with the data connection
-// processing loop.
 /// Refuses a new data connection while a transfer is in progress. Setting one up would replace the
 /// channels to the running transfer, so that a later ABOR could no longer reach it. The client can ask
 /// again once the transfer is done, so the reply is the transient 425.
@@ -77,6 +75,8 @@ where
     None
 }
 
+// modifies the session by adding channels that are used to communicate with the data connection
+// processing loop.
 #[tracing_attributes::instrument]
 pub(crate) async fn setup_inter_loop_comms<S, U>(session: SharedSession<S, U>, control_loop_tx: Sender<ControlChanMsg>)
 where
