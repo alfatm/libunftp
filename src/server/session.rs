@@ -93,6 +93,14 @@ where
     // Replies a command handler owes to an earlier command, such as the 426 of a transfer ABOR cancels.
     // The control loop writes them, in order, right before the handler's own reply.
     pub(crate) replies_first: Vec<Reply>,
+    // Replies owed to the command being handled itself, which the control loop writes right after the
+    // handler's own reply: the 425 of a transfer command whose data connection another task gave up on
+    // before the loop took the command's 150 to write it.
+    replies_after: Vec<Reply>,
+    // True from the moment a transfer command is queued until the control loop takes that command's
+    // reply to write it. A reply owed to the transfer meanwhile follows that reply rather than going
+    // ahead of it.
+    transfer_reply_untaken: bool,
     // Messages a command handler leaves for the control loop, which handles them, in order, right after
     // the handler's reply and before anything else. A handler runs in the control loop's own task, so it
     // does not send them through the control channel: with another task's reply already in the channel's
@@ -159,6 +167,8 @@ where
             transfer: None,
             last_transfer_id: 0,
             replies_first: Vec::new(),
+            replies_after: Vec::new(),
+            transfer_reply_untaken: false,
             loop_msgs: Vec::new(),
             reply_written: Vec::new(),
             aborted_calls: AbortedBackendCalls::default(),
@@ -258,7 +268,17 @@ where
         tx.try_send(QueuedCommand { command, abort })?;
         self.last_transfer_id = id;
         self.transfer = Some(handle);
+        self.transfer_reply_untaken = true;
         Ok(())
+    }
+
+    /// Takes the replies the control loop writes around the reply of the command just handled, which it
+    /// takes along with them: those owed to earlier commands, written before that reply, and those owed
+    /// to the command itself, written after it. A reply owed later to a transfer the command queued is
+    /// from then on one owed to an earlier command.
+    pub(crate) fn take_replies_around(&mut self) -> (Vec<Reply>, Vec<Reply>) {
+        self.transfer_reply_untaken = false;
+        (std::mem::take(&mut self.replies_first), std::mem::take(&mut self.replies_after))
     }
 
     /// Ends the transfer `id`, if it is still the session's transfer, and tells how many ABORs it has to
@@ -286,8 +306,11 @@ where
     /// client did not open in time or opened from an address the session does not accept, unless the
     /// client has opened it or set up another one since. A transfer command waiting for it is cancelled
     /// and owes its 425 (RFC 959, section 5.4, lists it among the replies that may follow the 150) in
-    /// `replies_first`. A transfer command sent later finds no data connection and is answered 425 at
-    /// once, rather than with a 150 that nothing follows.
+    /// `replies_first`, or in `replies_after` while the control loop has not taken the command's 150
+    /// yet: called from another task, this may run between the transfer command's handler and the
+    /// loop's write of its reply, and a 425 written ahead of the 150 would leave the 150 to be read as
+    /// the reply to the client's next command. A transfer command sent later finds no data connection
+    /// and is answered 425 at once, rather than with a 150 that nothing follows.
     pub(crate) fn give_up_data_connection(&mut self, data_conn: Option<u64>) -> GaveUp {
         if data_conn.is_some_and(|id| id != self.data_conn_id) || self.data_cmd_rx.is_none() {
             return GaveUp::Nothing;
@@ -298,8 +321,11 @@ where
         if !cancelled {
             return GaveUp::DataConnection;
         }
-        self.replies_first
-            .push(Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection"));
+        let reply = Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection");
+        match self.transfer_reply_untaken {
+            true => self.replies_after.push(reply),
+            false => self.replies_first.push(reply),
+        }
         GaveUp::QueuedTransfer
     }
 }
@@ -311,7 +337,8 @@ pub(crate) enum GaveUp {
     Nothing,
     /// The data connection, which no transfer command waited for.
     DataConnection,
-    /// The data connection and the transfer command that waited for it, whose 425 is in `replies_first`.
+    /// The data connection and the transfer command that waited for it, whose 425 is in `replies_first`
+    /// or `replies_after`.
     QueuedTransfer,
 }
 
@@ -371,6 +398,8 @@ mod tests {
         set_up_data_connection(&mut session, 1);
         set_up_data_connection(&mut session, 2);
         queue_retr(&mut session);
+        // The control loop writes the RETR's 150.
+        assert_eq!(session.take_replies_around(), (Vec::new(), Vec::new()));
 
         assert_eq!(session.give_up_data_connection(Some(1)), GaveUp::Nothing);
         assert!(session.queued_transfer_id().is_some(), "the transfer of the next data connection was cancelled");
@@ -383,6 +412,36 @@ mod tests {
         assert_eq!(
             session.replies_first,
             [Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection")]
+        );
+    }
+
+    // The wait for a data connection may give up on it from its own task between the transfer command's
+    // handler, which queued the command and answers 150, and the control loop's taking of that 150 to
+    // write it. The 425 is the transfer's final reply, so it follows the 150; written ahead of it, the
+    // 150 would be read as the reply to the client's next command. Once the 150 is taken, a 425 owed
+    // later goes ahead of the reply to whatever command the loop handles next.
+    #[test]
+    fn giving_up_before_the_transfer_commands_reply_is_taken_answers_after_it() {
+        let cant_open = Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection");
+        let mut session = session();
+        set_up_data_connection(&mut session, 1);
+        queue_retr(&mut session);
+
+        assert_eq!(session.give_up_data_connection(Some(1)), GaveUp::QueuedTransfer);
+        assert_eq!(
+            session.take_replies_around(),
+            (Vec::new(), vec![cant_open.clone()]),
+            "the 425 would go ahead of the 150"
+        );
+
+        set_up_data_connection(&mut session, 2);
+        queue_retr(&mut session);
+        assert_eq!(session.take_replies_around(), (Vec::new(), Vec::new()));
+        assert_eq!(session.give_up_data_connection(Some(2)), GaveUp::QueuedTransfer);
+        assert_eq!(
+            session.take_replies_around(),
+            (vec![cant_open], Vec::new()),
+            "the 425 would follow a later reply"
         );
     }
 

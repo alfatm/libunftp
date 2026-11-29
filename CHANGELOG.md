@@ -125,6 +125,9 @@
   `ABOR` and the idle timeout included, for as long as the system retried, about two minutes on Linux. A
   connection the client refuses is answered the same way, where `PORT` itself was answered `425`, which RFC 959
   does not list among its replies.
+- libunftp: Write the `425` of a transfer command whose data connection is given up on (refused, timed out, or opened
+  from another address) after the command's `150`, also when the server gives up while it is handling the command.
+  The `425` could be written ahead of the `150`, which the client then read as the reply to its next command.
 - libunftp: In proxy protocol mode, refuse `PORT` with `502 Active mode is not available behind a proxy`, without
   connecting anywhere. The data channel takes connections from the proxy's address alone, so a connection made to
   the client itself is closed at once. `PORT` was checked against the proxy's address: one naming the client was

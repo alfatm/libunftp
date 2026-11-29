@@ -456,15 +456,20 @@ where
                                         ..
                                     }
                                 );
-                            let (replies_first, told, after_transfer) = {
+                            let (replies_first, replies_owed_after, told, after_transfer) = {
                                 let mut session = shared_session.lock().await;
                                 let connected_since = waits_for_transfer.is_some() && session.transfer_in_progress_id() == waits_for_transfer;
                                 let after_transfer = connected_since || (late_reply && session.transfer_in_progress());
                                 handler_msgs.extend(session.loop_msgs.drain(..));
                                 let told = std::mem::take(&mut session.reply_written).into_iter().chain(told_after);
-                                (std::mem::take(&mut session.replies_first), told, after_transfer)
+                                let (replies_first, replies_owed_after) = session.take_replies_around();
+                                (replies_first, replies_owed_after, told, after_transfer)
                             };
-                            let replies = replies_first.into_iter().chain(std::iter::once(reply)).chain(replies_after);
+                            let replies = replies_first
+                                .into_iter()
+                                .chain(std::iter::once(reply))
+                                .chain(replies_owed_after)
+                                .chain(replies_after);
                             // A handler's `Session::when_reply_written` is told only here, after its reply is
                             // written, and for a reply held until the transfer ends, only once that is written
                             // too: a passive port's wait runs from then. No test tells this from a signal given

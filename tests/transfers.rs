@@ -1756,7 +1756,9 @@ async fn port_to_a_client_that_never_answers_gets_425_for_its_transfer() {
 
 // A data connection the client refuses after PORT is given up as one that does not open in time: the PORT
 // is answered 200, as it is before the server connects, and the transfer command 425. RFC 959 lists no 425
-// among the replies to PORT, which got it.
+// among the replies to PORT, which got it. The refusal may land while the RETR is handled, and the 425 then
+// still follows the RETR's 150, where it was once written ahead of it and the NOOP read the 150: that order
+// is met here only now and then, and a unit test of the session pins it.
 #[tokio::test(flavor = "multi_thread")]
 async fn port_to_a_client_that_refuses_gets_425_for_its_transfer() {
     initialize();
