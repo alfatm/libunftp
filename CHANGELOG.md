@@ -92,6 +92,10 @@
 - libunftp: In the pooled listener mode, a passive port range of a single port works, and the last port of a range
   is handed out too. A single port divided by zero, which panicked the listener, and the search for a free port
   never reached the range's last port.
+- libunftp: Refuse `PORT` to another host than the client's with `500 Illegal PORT command: not the client's address`
+  (RFC 2577, section 3), as vsftpd and ProFTPD do, without connecting to it. The server connected, answered
+  `200 PORT command successful`, then closed the connection, so the client learned of the refusal only from its
+  transfer's failure. A client on an IPv4-mapped IPv6 control connection keeps the data connection `PORT` opens.
 
 ### libunftp 0.25.1
 

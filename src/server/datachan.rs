@@ -1125,8 +1125,10 @@ where
 
         match socket.peer_addr() {
             Ok(datachan_addr) => {
-                let controlchan_ip = session.source.ip();
-                if controlchan_ip != datachan_addr.ip() {
+                // Canonical, so that a client on an IPv4-mapped IPv6 control connection, which PORT
+                // connects to over IPv4, keeps its data connection.
+                let controlchan_ip = session.source.ip().to_canonical();
+                if controlchan_ip != datachan_addr.ip().to_canonical() {
                     let closed = socket.shutdown().await;
                     if let Err(err) = closed {
                         slog::error!(

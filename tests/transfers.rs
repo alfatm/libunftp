@@ -1466,6 +1466,37 @@ async fn a_transfer_whose_data_connection_comes_from_another_address_gets_425() 
     assert_eq!(read_to_end(stranger).await, "", "the connection from another address is closed");
 }
 
+// PORT naming another host than the client's is refused at once with 500 (RFC 2577, section 3: the FTP
+// bounce attack), and the server connects nowhere: the listener at the other address finds no connection
+// waiting once the reply is read, where the server used to connect before it answered 200. The session's
+// next transfer command finds no data connection, and a PORT naming the client's own address still
+// carries a transfer. Linux only, for 127.0.0.2 as above.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn port_to_another_host_is_refused_without_connecting() {
+    initialize();
+    let mut client = Client::login().await;
+    let elsewhere = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let port = elsewhere.local_addr().unwrap().port();
+
+    client
+        .command(
+            &format!("PORT 127,0,0,2,{},{}", port >> 8, port & 0xff),
+            "500 Illegal PORT command: not the client's address",
+        )
+        .await;
+    let connected = tokio::time::timeout(Duration::from_millis(200), elsewhere.accept()).await;
+    assert!(connected.is_err(), "the server connected to the other host");
+    client.command("RETR content.txt", "425 No data connection established").await;
+
+    let (active, port) = active_listener().await;
+    client.command(&port, "200 PORT command successful").await;
+    let active_data = accept(&active).await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(active_data).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
 // In pooled listener mode the passive ports listen all the time, and the session gives up on the port it
 // was given once the server's wait runs out, as in the default mode: the transfer command waiting for it
 // gets 425, and a connection the client opens to the port later is closed.
