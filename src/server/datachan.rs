@@ -185,10 +185,12 @@ fn nlst_failure(err: std::io::Error) -> Error {
     }
 }
 
-async fn send_reply(tx: &Sender<ControlChanMsg>, logger: &slog::Logger, reply: Reply) {
-    let sent = tx.send(ControlChanMsg::CommandChannelReply(reply)).await;
+/// Tells the control loop that the transfer `id` is over, with its final reply, if any.
+async fn end_transfer(tx: &Sender<ControlChanMsg>, logger: &slog::Logger, id: u64, reply: Option<ControlChanMsg>) {
+    let reply = reply.map(Box::new);
+    let sent = tx.send(ControlChanMsg::TransferEnded { id, reply }).await;
     if let Err(err) = sent {
-        slog::warn!(logger, "Could not send a reply to the control channel: {:?}", err);
+        slog::warn!(logger, "Could not send the end of the transfer to the control channel: {:?}", err);
     }
 }
 
@@ -221,26 +223,16 @@ where
     Storage::Metadata: Metadata,
     User: UserDetail + 'static,
 {
-    /// Runs the transfer command and answers it. The transfer ends, as far as the session is concerned,
-    /// before its final reply goes out, so that a command the client sends once it has read the reply
-    /// finds no transfer in progress. Each ABOR received for the transfer is answered after that reply.
-    async fn execute(self, queued: QueuedCommand, session_arc: SharedSession<Storage, User>) {
+    /// Runs the transfer command and hands its final reply to the control loop, which ends the transfer
+    /// as it writes the reply and then answers each ABOR the transfer received.
+    async fn execute(self, queued: QueuedCommand) {
         let QueuedCommand { command, mut abort } = queued;
         let p = command.path().unwrap_or_default();
         slog::debug!(self.logger, "Data channel command received: {:?}", command; "path" => p);
         let control_msg_tx = self.control_msg_tx.clone();
         let logger = self.logger.clone();
         let reply = self.execute_command(command, &mut abort).await;
-        let aborts = session_arc.lock().await.end_transfer(abort.id()).unwrap_or(0);
-        if let Some(reply) = reply {
-            let sent = control_msg_tx.send(reply).await;
-            if let Err(err) = sent {
-                slog::warn!(logger, "Could not send the reply to the transfer to the control channel: {:?}", err);
-            }
-        }
-        for _ in 0..aborts {
-            send_reply(&control_msg_tx, &logger, abor_reply()).await;
-        }
+        end_transfer(&control_msg_tx, &logger, abort.id(), reply).await;
     }
 
     /// Runs the transfer command and tells what to answer it with, if anything.
@@ -805,37 +797,17 @@ where
         let id = queued.abort.id();
         // The transfer runs in a task of its own, so that a panic in it ends only that task, and is
         // answered here.
-        let transfer = tokio::spawn(command_executor.execute(queued, Arc::clone(&session_arc)));
+        let transfer = tokio::spawn(command_executor.execute(queued));
         let ended = transfer.await;
+        // The task sends the end of the transfer as its last step, so a task that failed has not sent
+        // it. Without this 451, the client would wait for the reply forever, and the session would take
+        // the transfer for one still in progress.
         if let Err(err) = ended {
             slog::error!(logger, "The data channel failed during a transfer: {:?}", err);
-            answer_failed_transfer(&session_arc, id, &control_msg_tx, &logger).await;
+            let reply = Reply::new(ReplyCode::LocalError, "Requested action aborted: local error in processing");
+            end_transfer(&control_msg_tx, &logger, id, Some(ControlChanMsg::CommandChannelReply(reply))).await;
         }
     });
-}
-
-/// Answers the transfer `id`, whose data channel task failed, with 451, and the ABORs it received with
-/// their 226, unless it had already sent its final reply. The client would otherwise wait for the reply
-/// forever, and the session would take the transfer for one still in progress.
-async fn answer_failed_transfer<Storage, User>(session_arc: &SharedSession<Storage, User>, id: u64, tx: &Sender<ControlChanMsg>, logger: &slog::Logger)
-where
-    Storage: StorageBackend<User> + 'static,
-    Storage::Metadata: Metadata,
-    User: UserDetail + 'static,
-{
-    let aborts = session_arc.lock().await.end_transfer(id);
-    let Some(aborts) = aborts else {
-        return;
-    };
-    send_reply(
-        tx,
-        logger,
-        Reply::new(ReplyCode::LocalError, "Requested action aborted: local error in processing"),
-    )
-    .await;
-    for _ in 0..aborts {
-        send_reply(tx, logger, abor_reply()).await;
-    }
 }
 
 use std::time::Duration;

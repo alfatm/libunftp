@@ -21,8 +21,10 @@ pub struct QueuedCommand {
 }
 
 /// The session's handle on a transfer command, from the moment it is handed to a data connection until
-/// the data channel ends it, right before the transfer's final reply. ABOR reaches the transfer through
-/// it, whatever data connections the client sets up in the meantime.
+/// the control loop writes the transfer's final reply. ABOR reaches the transfer through it. A command
+/// still waiting for its data connection is dropped with its handle by `Session::cancel_queued_transfer`,
+/// when ABOR or a new data connection gives up on it. A second transfer command handed to a data
+/// connection while one runs takes the handle's place, and the first can no longer be aborted.
 #[derive(Debug)]
 pub struct TransferHandle {
     id: u64,
@@ -52,7 +54,7 @@ impl TransferHandle {
         self.id
     }
 
-    /// Asks the transfer to abort. Each ABOR is answered once the transfer has sent its final reply.
+    /// Asks the transfer to abort. Each ABOR is answered once the transfer's final reply is written.
     pub fn abort(&self) {
         self.aborts.send_modify(|aborts| *aborts += 1);
     }
@@ -69,28 +71,15 @@ impl AbortSubscription {
         self.id
     }
 
-    /// Completes once an ABOR has been sent for the transfer, at once if one already has. Never
-    /// completes once the session has dropped the transfer's handle, since no ABOR can reach it then.
+    /// Completes once an ABOR has been counted for the transfer, at once if one already has been, even
+    /// after the session has dropped the transfer's handle. Never completes if the handle is dropped
+    /// with no ABOR counted, since none can reach the transfer then.
     pub async fn requested(&mut self) {
         let requested = self.aborts.wait_for(|aborts| *aborts > 0).await.is_ok();
         if !requested {
             std::future::pending::<()>().await;
         }
     }
-}
-
-/// Sends `replies` to the control channel, in order, after the reply of the command being handled. They
-/// are sent from a task of their own: the control loop reads the channel only once the handler returns.
-pub(crate) fn send_replies_later(tx: Sender<ControlChanMsg>, logger: slog::Logger, replies: Vec<Reply>) {
-    tokio::spawn(async move {
-        for reply in replies {
-            let sent = tx.send(ControlChanMsg::CommandChannelReply(reply)).await;
-            if let Err(err) = sent {
-                slog::warn!(logger, "Could not send a reply to the control channel: {}", err);
-                return;
-            }
-        }
-    });
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -212,6 +201,11 @@ pub enum ControlChanMsg {
     StorageError(storage::Error),
     /// Reply on the command channel
     CommandChannelReply(Reply),
+    /// The transfer `id` is over and `reply`, if any, is its final reply. The control loop ends the
+    /// session's transfer as it writes the reply, then answers each ABOR the transfer received, so that
+    /// no command is read in between that would find the transfer still in progress or answer an ABOR
+    /// before it.
+    TransferEnded { id: u64, reply: Option<Box<ControlChanMsg>> },
 }
 
 impl fmt::Display for ControlChanMsg {

@@ -22,6 +22,7 @@ use crate::{
             middleware::ControlChanMiddleware,
             notify::EventDispatcherMiddleware,
         },
+        datachan::abor_reply,
         failed_logins::FailedLoginsCache,
         ftpserver::options::{FtpsRequired, PassiveHost, SiteCommandHandler, SiteMd5},
         session::SharedSession,
@@ -294,36 +295,46 @@ where
         slog::info!(logger, "Starting control loop");
         loop {
             let incoming = {
-                #[allow(unused_assignments)]
-                let mut incoming = None;
                 let mut timeout_delay = Box::pin(tokio::time::sleep(idle_session_timeout));
                 tokio::select! {
+                    // A transfer's reply already waiting goes out before a command read at the same
+                    // moment is handled, as the command may well have been sent after the reply's
+                    // transfer ended.
+                    biased;
+                    Some(msg) = control_msg_rx.recv() => Some(Ok(Event::InternalMsg(msg))),
                     cmd = command_source.next() => {
                         match cmd {
-                            Some(cmd_result) => incoming = Some(cmd_result.flatten().map(Event::Command)),
+                            Some(cmd_result) => Some(cmd_result.flatten().map(Event::Command)),
                             None => {
                                 slog::info!(logger, "Control connection was closed.");
-                                incoming = Some(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)))
+                                Some(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)))
                             }
                         }
-                    },
-                    Some(msg) = control_msg_rx.recv() => {
-                        incoming = Some(Ok(Event::InternalMsg(msg)));
                     },
                     _ = &mut timeout_delay => {
                         let session = shared_session.lock().await;
                         match session.transfer_in_progress() {
-                            true => incoming = None,
-                            false => incoming = Some(Err(ControlChanError::new(ControlChanErrorKind::ControlChannelTimeout)))
-                        };
+                            true => None,
+                            false => Some(Err(ControlChanError::new(ControlChanErrorKind::ControlChannelTimeout)))
+                        }
                     },
                     _ = shutdown.listen() => {
                         slog::info!(logger, "Closing open control connection because of shutdown signal");
-                        incoming = Some(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)))
                         // TODO: Do we want to wait a bit for a data transfer to complete i.e. session.transfer_in_progress() is true?
+                        Some(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)))
                     }
                 }
-                incoming
+            };
+            // A transfer ends, as far as the session is concerned, as its final reply is written, and the
+            // ABORs it received are answered right after that reply (RFC 959, section 4.1.3), so that no
+            // command is handled in between.
+            let (incoming, replies_after) = match incoming {
+                Some(Ok(Event::InternalMsg(ControlChanMsg::TransferEnded { id, reply }))) => {
+                    let aborts = shared_session.lock().await.end_transfer(id).unwrap_or(0);
+                    let reply = reply.map_or(ControlChanMsg::CommandChannelReply(Reply::none()), |reply| *reply);
+                    (Some(Ok(Event::InternalMsg(reply))), vec![abor_reply(); aborts])
+                }
+                incoming => (incoming, Vec::new()),
             };
             match incoming {
                 None => {} // Loop again
@@ -359,7 +370,9 @@ where
                                         ..
                                     }
                                 );
-                            reply_sink.send(reply).await.map(|()| start_tls)
+                            let replies_first = std::mem::take(&mut shared_session.lock().await.replies_first);
+                            let replies = replies_first.into_iter().chain(std::iter::once(reply)).chain(replies_after);
+                            reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await.map(|()| start_tls)
                         }
                     };
 
@@ -522,6 +535,8 @@ where
             }
             StorageError(error_type) => Ok(storage_error_reply(&error_type)),
             CommandChannelReply(reply) => Ok(reply),
+            // The control loop takes the transfer's reply out of it before the event chain sees it.
+            TransferEnded { .. } => Ok(Reply::none()),
         }
     }
 

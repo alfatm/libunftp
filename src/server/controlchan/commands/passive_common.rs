@@ -4,7 +4,7 @@ use crate::{
     auth::UserDetail,
     server::{
         ControlChanErrorKind, ControlChanMsg,
-        chancomms::{PortAllocationError, QueuedCommand, SwitchboardMessage, SwitchboardSender, send_replies_later},
+        chancomms::{PortAllocationError, QueuedCommand, SwitchboardMessage, SwitchboardSender},
         controlchan::{Reply, ReplyCode, error::ControlChanError, handler::CommandContext},
         datachan,
         session::SharedSession,
@@ -65,12 +65,13 @@ pub(crate) fn try_port_range(local_addr: SocketAddr, passive_ports: RangeInclusi
 // The new data connection replaces the one set up before it, which the client has given up on: a
 // data connection opened earlier and still waiting for its command ends, as its channel closes, and
 // a transfer command still waiting for the earlier one to be opened is answered with 425 (RFC 959,
-// section 5.4, lists it among the replies that may follow the 150). A transfer in progress is left
-// alone, so that it runs to its end and ABOR still reaches it.
+// section 5.4, lists it among the replies that may follow the 150), before the reply of the command
+// that replaced its data connection. A transfer in progress is left alone, so that it runs to its end
+// and ABOR still reaches it.
 //
 // Returns the id of the new data connection, which a connection accepted for it is checked against.
 #[tracing_attributes::instrument]
-pub(crate) async fn setup_inter_loop_comms<S, U>(session: SharedSession<S, U>, control_loop_tx: Sender<ControlChanMsg>, logger: slog::Logger) -> u64
+pub(crate) async fn setup_inter_loop_comms<S, U>(session: SharedSession<S, U>, control_loop_tx: Sender<ControlChanMsg>) -> u64
 where
     U: UserDetail + 'static,
     S: StorageBackend<U> + 'static,
@@ -82,7 +83,7 @@ where
     let cancelled = session.cancel_queued_transfer();
     if cancelled {
         let reply = Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection");
-        send_replies_later(control_loop_tx.clone(), logger, vec![reply]);
+        session.replies_first.push(reply);
     }
     session.data_cmd_tx = Some(cmd_tx);
     session.data_cmd_rx = Some(cmd_rx);
@@ -115,7 +116,7 @@ where
 
     let reply = cmd.build_reply(&args, port).await?;
     if reply.is_positive() {
-        let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone(), args.logger.clone()).await;
+        let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone()).await;
         // Open the data connection in a new task and process it.
         // We cannot await this since we first need to let the client know where to connect :-)
         tokio::spawn(async move {
@@ -154,7 +155,7 @@ where
             // then, does not take the new data connection's place. The client learns of the new port
             // only from this reply.
             if reply.is_positive() {
-                setup_inter_loop_comms(args.session.clone(), args.tx_control_chan, args.logger.clone()).await;
+                setup_inter_loop_comms(args.session.clone(), args.tx_control_chan).await;
             }
             Ok(reply)
         }

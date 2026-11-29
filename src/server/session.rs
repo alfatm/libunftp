@@ -4,6 +4,7 @@
 use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::metrics;
 use crate::server::chancomms::{self, DataChanCmd, QueuedCommand, TransferHandle};
+use crate::server::controlchan::Reply;
 use crate::server::failed_logins::FailedLoginsCache;
 use crate::server::switchboard::SocketAddrPair;
 use crate::server::switchboard::SwitchboardKey;
@@ -84,6 +85,9 @@ where
     pub transfer: Option<TransferHandle>,
     // The id of the last transfer handed to a data connection.
     last_transfer_id: u64,
+    // Replies a command handler owes to an earlier command, such as the 426 of a transfer ABOR cancels.
+    // The control loop writes them, in order, right before the handler's own reply.
+    pub(crate) replies_first: Vec<Reply>,
     // This may not be needed here...
     pub control_msg_tx: Option<Sender<ControlChanMsg>>,
     // The socket address of the client on the control channel
@@ -135,6 +139,7 @@ where
             data_conn_id: 0,
             transfer: None,
             last_transfer_id: 0,
+            replies_first: Vec::new(),
             control_msg_tx: None,
             source,
             control_connection: None,
@@ -207,7 +212,7 @@ where
     }
 
     /// Ends the transfer `id`, if it is still the session's transfer, and tells how many ABORs it has to
-    /// answer.
+    /// answer. The control loop calls it as it writes the transfer's final reply.
     pub fn end_transfer(&mut self, id: u64) -> Option<usize> {
         if self.transfer.as_ref().is_none_or(|transfer| transfer.id() != id) {
             return None;

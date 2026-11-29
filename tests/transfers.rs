@@ -372,6 +372,11 @@ impl Client {
 
     async fn pasv(&mut self) -> SocketAddr {
         self.send("PASV").await;
+        self.pasv_reply().await
+    }
+
+    /// Reads the reply to a PASV and returns the address it names.
+    async fn pasv_reply(&mut self) -> SocketAddr {
         let reply = self.reply().await;
         assert!(reply.starts_with("227 Entering Passive Mode"), "unexpected reply {reply:?}");
         let body = reply.split_once('(').and_then(|(_, rest)| rest.split_once(')')).unwrap().0;
@@ -588,8 +593,8 @@ async fn abor_right_after_stor_aborts_it() {
 
 // ABOR between the 150 of a transfer command and the opening of its data connection: the transfer never
 // starts, and ends abnormally, so the 150 is followed at once by the 426 and the 226 (RFC 959, section
-// 4.1.3). The data connection the client opens afterwards is closed without the backend seeing the
-// upload, and no other reply follows.
+// 4.1.3), ahead of the reply to a command sent right behind the ABOR. The data connection the client
+// opens afterwards is closed without the backend seeing the upload, and no other reply follows.
 #[tokio::test(flavor = "multi_thread")]
 async fn abor_before_the_data_connection_is_opened_cancels_the_transfer() {
     initialize();
@@ -599,9 +604,10 @@ async fn abor_before_the_data_connection_is_opened_cancels_the_transfer() {
 
     let addr = client.pasv().await;
     client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
-    client.send("ABOR").await;
+    client.send("ABOR\r\nNOOP").await;
     assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(client.reply().await, "200 Successfully did nothing");
 
     let data = tcp_pasv_connect(addr).await.unwrap();
     assert_eq!(read_to_end(data).await, "", "the data connection is closed");
@@ -688,8 +694,9 @@ async fn abor_after_a_pasv_during_an_upload_aborts_the_upload() {
 }
 
 // A transfer command that waits for a data connection the client then replaces with another one can never
-// run. It is answered with 425 (RFC 959, section 5.4, lists it among the replies that may follow the 150),
-// after the reply to the PASV that replaced its data connection, and the new one carries the next transfer.
+// run. It is answered with 425 (RFC 959, section 5.4, lists it among the replies that may follow the 150)
+// before the reply to the PASV that replaced its data connection, so that a client reading replies in order
+// does not take the 227 for the transfer's reply. The new data connection carries the next transfer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_whose_data_connection_a_pasv_replaced_gets_425() {
     initialize();
@@ -697,8 +704,9 @@ async fn a_transfer_whose_data_connection_a_pasv_replaced_gets_425() {
 
     client.pasv().await;
     client.command("RETR content.txt", "150 Sending data").await;
-    let addr = client.pasv().await;
+    client.send("PASV").await;
     assert_eq!(client.reply().await, "425 Can't open data connection");
+    let addr = client.pasv_reply().await;
 
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
