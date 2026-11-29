@@ -1164,6 +1164,8 @@ where
             Some(ref tx) => tx.clone(),
             None => {
                 slog::error!(logger, "Control loop message sender expected to be set up. Aborting data loop.");
+                // A transfer command waiting for this connection gets its 425 rather than nothing.
+                give_up_data_connection(&logger, &mut session, data_conn);
                 return;
             }
         };
