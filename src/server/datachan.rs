@@ -175,6 +175,18 @@ fn transfer_aborted_reply() -> Reply {
     Reply::new(ReplyCode::ConnectionClosed, "Connection closed; transfer aborted")
 }
 
+/// The error an NLST whose listing failed is answered with. A storage error the backend refused
+/// the listing with (carried inside the I/O error, as the default `StorageBackend::nlst` does) is
+/// answered as LIST answers it, so a backend's `552` for a directory too large to list stays `552`.
+/// Any other failure is `550`. This matters to lftp, which reads a `550` to an NLST without a path
+/// (the one it sends after a CWD) as an empty directory, and so takes a refusal for a listing.
+fn nlst_failure(err: std::io::Error) -> Error {
+    match err.downcast::<Error>() {
+        Ok(refused) => refused,
+        Err(err) => Error::new(ErrorKind::PermanentDirectoryNotAvailable, err),
+    }
+}
+
 async fn send_reply(tx: &Sender<ControlChanMsg>, logger: &slog::Logger, reply: Reply) {
     let sent = tx.send(ControlChanMsg::CommandChannelReply(reply)).await;
     if let Err(err) = sent {
@@ -545,11 +557,7 @@ where
 
         let list_result = match command {
             ListCommand::List => self.storage.list_fmt((*self.user).as_ref().unwrap(), path.clone()).await,
-            ListCommand::Nlst => self
-                .storage
-                .nlst((*self.user).as_ref().unwrap(), path.clone())
-                .await
-                .map_err(|e| Error::new(ErrorKind::PermanentDirectoryNotAvailable, e)),
+            ListCommand::Nlst => self.storage.nlst((*self.user).as_ref().unwrap(), path.clone()).await.map_err(nlst_failure),
         };
 
         match list_result {
@@ -981,5 +989,27 @@ impl ListCommand {
             ListCommand::List => "list",
             ListCommand::Nlst => "nlst",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nlst_failure;
+    use crate::storage::{Error, ErrorKind};
+
+    #[test]
+    fn an_nlst_refused_by_the_backend_keeps_the_backends_kind() {
+        let refused = std::io::Error::other(Error::from(ErrorKind::ExceededStorageAllocationError));
+        assert_eq!(nlst_failure(refused).kind(), ErrorKind::ExceededStorageAllocationError);
+        let permission = std::io::Error::other(Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(nlst_failure(permission).kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn an_nlst_failing_otherwise_is_550_directory_not_available() {
+        let failed = std::io::Error::from(std::io::ErrorKind::Other);
+        assert_eq!(nlst_failure(failed).kind(), ErrorKind::PermanentDirectoryNotAvailable);
+        let worded = std::io::Error::other("the backend is down");
+        assert_eq!(nlst_failure(worded).kind(), ErrorKind::PermanentDirectoryNotAvailable);
     }
 }

@@ -274,14 +274,16 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     }
 
     /// Returns an `NLST` listing containing only each entry's basename, with entries separated by
-    /// CRLF. Storage errors are converted to a generic I/O error.
+    /// CRLF. A storage error from [`list`](Self::list) is carried inside the I/O error, and the
+    /// server answers `NLST` with that error's reply, as it answers `LIST`; any other I/O error is
+    /// answered `550`.
     #[allow(clippy::type_complexity)]
     async fn nlst<P>(&self, user: &User, path: P) -> std::result::Result<std::io::Cursor<Vec<u8>>, std::io::Error>
     where
         P: AsRef<Path> + Send + Debug,
         Self::Metadata: Metadata + 'static,
     {
-        let list = self.list(user, path).await.map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))?;
+        let list = self.list(user, path).await.map_err(std::io::Error::other)?;
 
         let buffer = list.iter().fold(String::new(), |mut buf, fi| {
             let _ = write!(
