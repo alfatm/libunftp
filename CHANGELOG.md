@@ -113,6 +113,13 @@
   (RFC 2577, section 3), as vsftpd and ProFTPD do, without connecting to it. The server connected, answered
   `200 PORT command successful`, then closed the connection, so the client learned of the refusal only from its
   transfer's failure. A client on an IPv4-mapped IPv6 control connection keeps the data connection `PORT` opens.
+- libunftp: Answer `PORT` with `200` before connecting to the client, and give the connection up once it has not
+  opened within `passive_accept_timeout`, as a passive port the client never connects to: the transfer command
+  waiting for it gets `425 Can't open data connection`, one sent after it `425` at once. The connection was made
+  inside the control loop with no time limit, so a client whose firewall drops the server's SYN froze the session,
+  `ABOR` and the idle timeout included, for as long as the system retried, about two minutes on Linux. A
+  connection the client refuses is answered the same way, where `PORT` itself was answered `425`, which RFC 959
+  does not list among its replies.
 - libunftp: In proxy protocol mode, refuse `PORT` with `502 Active mode is not available behind a proxy`, without
   connecting anywhere. The data channel takes connections from the proxy's address alone, so a connection made to
   the client itself is closed at once. `PORT` was checked against the proxy's address: one naming the client was

@@ -608,6 +608,10 @@ where
     /// answered `425` at once. A connection the client opens to the port later is refused, or, in the
     /// [pooled listener mode](Self::pooled_listener_mode), closed.
     ///
+    /// The same time bounds the connection the server opens to the client after `PORT`, which `PORT` is
+    /// answered `200` before: a connection that fails, or does not open in time, as when the client's
+    /// firewall drops it, is given up as a passive port the client never connects to.
+    ///
     /// # Example
     ///
     /// ```rust

@@ -648,6 +648,36 @@ async fn active_listener() -> (TcpListener, String) {
     (listener, format!("PORT 127,0,0,1,{},{}", port >> 8, port & 0xff))
 }
 
+/// A listener for an active-mode transfer that never answers the server's connection, and the PORT command
+/// that names it. Linux drops a SYN for a listener whose accept queue is full, and the connecting side
+/// retries it for minutes, as when a firewall drops it: the queue is filled with connections that are kept
+/// open, until one does not open in a moment.
+async fn unanswering_listener() -> (TcpListener, Vec<TcpStream>, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..16 {
+        let connected = tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await;
+        let Ok(connected) = connected else {
+            let port = format!("PORT 127,0,0,1,{},{}", addr.port() >> 8, addr.port() & 0xff);
+            return (listener, queued, port);
+        };
+        queued.push(connected.unwrap());
+    }
+    panic!("the listener's accept queue did not fill up");
+}
+
+/// Reads the replies to a transfer command up to its final one, past a 150 that may come first.
+async fn final_reply(client: &mut Client) -> String {
+    let reply = client.reply().await;
+    match reply.starts_with("150 ") {
+        true => client.reply().await,
+        false => reply,
+    }
+}
+
 async fn accept(listener: &TcpListener) -> TcpStream {
     tokio::time::timeout(PATIENCE, listener.accept())
         .await
@@ -1426,8 +1456,10 @@ async fn a_late_connection_to_a_replaced_passive_port_is_closed() {
 
 // A data connection the client opened and then replaced with another one, before sending a transfer
 // command, can get no command any more. It is closed, rather than left open waiting for one. The server
-// opens an active-mode data connection before it answers the PORT, so the connection is taken before the
-// PASV that replaces it.
+// opens an active-mode data connection once it has answered the PORT, and takes it for the session right
+// after it opens, so the NOOP's round trip lets it do so before the PASV that replaces it. Were the PASV
+// handled first, the connection would be closed as one to a replaced data connection: the test then passes
+// without the path it is meant to cover.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_data_connection_replaced_before_its_command_is_closed() {
     initialize();
@@ -1436,6 +1468,7 @@ async fn a_data_connection_replaced_before_its_command_is_closed() {
     let (active, port) = active_listener().await;
     client.command(&port, "200 PORT command successful").await;
     let data = accept(&active).await;
+    client.command("NOOP", "200 Successfully did nothing").await;
     client.pasv().await;
     assert_eq!(read_to_end(data).await, "", "the replaced data connection is closed");
 }
@@ -1662,6 +1695,43 @@ async fn a_transfer_whose_data_connection_comes_from_another_address_gets_425() 
         .unwrap();
     assert_eq!(client.reply().await, "425 Can't open data connection");
     assert_eq!(read_to_end(stranger).await, "", "the connection from another address is closed");
+}
+
+// The server opens the data connection of a PORT in a task of its own, for up to the passive accept timeout,
+// so a client whose port never answers the server's SYN, as behind a firewall that drops it, does not hold
+// the session: the PORT is answered 200 at once, the transfer command after it gets 425 once the connection
+// has not opened in time (at once if it comes after that), and the session goes on. The connection was made
+// in the control loop with no time limit, which held the session, ABOR and the idle timeout included, for as
+// long as the system retried the SYN. Linux only, for the full accept queue that drops the SYN.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn port_to_a_client_that_never_answers_gets_425_for_its_transfer() {
+    initialize();
+    let mut client = Client::login_to(HASTY_ADDR).await;
+    let (_listener, _queued, port) = unanswering_listener().await;
+
+    client.command(&port, "200 PORT command successful").await;
+    client.send("RETR content.txt").await;
+    let reply = final_reply(&mut client).await;
+    assert!(reply.starts_with("425 "), "unexpected reply to the transfer {reply:?}");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+// A data connection the client refuses after PORT is given up as one that does not open in time: the PORT
+// is answered 200, as it is before the server connects, and the transfer command 425. RFC 959 lists no 425
+// among the replies to PORT, which got it.
+#[tokio::test(flavor = "multi_thread")]
+async fn port_to_a_client_that_refuses_gets_425_for_its_transfer() {
+    initialize();
+    let mut client = Client::login().await;
+    let (closed, port) = active_listener().await;
+    drop(closed);
+
+    client.command(&port, "200 PORT command successful").await;
+    client.send("RETR content.txt").await;
+    let reply = final_reply(&mut client).await;
+    assert!(reply.starts_with("425 "), "unexpected reply to the transfer {reply:?}");
+    client.command("NOOP", "200 Successfully did nothing").await;
 }
 
 // PORT naming another host than the client's is refused at once with 500 (RFC 2577, section 3: the FTP

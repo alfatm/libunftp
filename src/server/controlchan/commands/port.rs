@@ -73,10 +73,10 @@ where
         // the proxy's address, as passive ones arrive, so an active-mode connection, made to the client
         // itself, would be closed as soon as it is open: the PORT is refused rather than answered 200
         // for a transfer that cannot run. 502, as when active mode is not enabled.
-        let (client, behind_proxy) = {
+        let (client, behind_proxy, connect_timeout) = {
             let session = session.lock().await;
             let client = session.control_connection.map_or(session.source, |pair| pair.source);
-            (client, client != session.source)
+            (client, client != session.source, session.data_timeouts.passive_accept)
         };
         if behind_proxy {
             slog::warn!(logger, "Refusing PORT to {} from {}, a client behind a proxy", addr, client);
@@ -95,18 +95,25 @@ where
             return Ok(Reply::new(ReplyCode::CommandSyntaxError, "Illegal PORT command: not the client's address"));
         }
 
-        let stream: io::Result<TcpStream> = TcpStream::connect(addr).await;
-
-        let stream = match stream {
-            Err(e) => {
-                slog::error!(logger, "Could not connect to client for active mode: {}", e);
-                return Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Could not establish data connection"));
-            }
-            Ok(s) => s,
-        };
-
+        // The connection is made in a task of its own, as a passive port's is accepted: a client whose
+        // firewall drops the server's SYN would otherwise hold the control loop, which runs this handler,
+        // for as long as the system retries it, minutes on Linux. It is bounded by the passive accept
+        // timeout, the time a data connection may take to open, and one that fails or runs out of it is
+        // given up as a passive port the client never connects to: a transfer command waiting for it gets
+        // 425, the replies RFC 959 (section 5.4) lists after the 150, and one sent after it gets 425 at
+        // once. 425 is no reply to PORT itself in RFC 959, and vsftpd and ProFTPD too connect only after
+        // they answer it.
         let data_conn = passive_common::setup_inter_loop_comms(session.clone(), tx).await;
-        datachan::spawn_processing(logger, session, stream, Some(data_conn)).await;
+        tokio::spawn(async move {
+            let connected = tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await;
+            let failed = match connected {
+                Ok(Ok(stream)) => return datachan::spawn_processing(logger, session, stream, Some(data_conn)).await,
+                Ok(Err(err)) => err,
+                Err(_) => io::Error::new(io::ErrorKind::TimedOut, "the connection did not open within the passive accept timeout"),
+            };
+            slog::warn!(logger, "Could not connect to client {} for active mode: {}", addr, failed);
+            datachan::give_up_data_connection(&logger, &mut *session.lock().await, Some(data_conn));
+        });
 
         Ok(Reply::new(ReplyCode::CommandOkay, "PORT command successful"))
     }
