@@ -156,6 +156,7 @@ where
     pub collect_metrics: bool,
     pub idle_session_timeout: Duration,
     pub data_timeouts: DataTimeouts,
+    pub ftps_control_handshake_timeout: Duration,
     pub logger: slog::Logger,
     pub ftps_required_control_chan: FtpsRequired,
     pub ftps_required_data_chan: FtpsRequired,
@@ -193,6 +194,7 @@ where
         collect_metrics,
         idle_session_timeout,
         data_timeouts,
+        ftps_control_handshake_timeout,
         logger,
         site_md5: sitemd5,
         site_handlers,
@@ -468,10 +470,21 @@ where
                             // anything else is read from the plain connection.
                             slog::info!(logger, "Upgrading control channel to TLS");
                             let channel = reply_sink.reunite(command_source).expect("halves of the same control channel");
-                            let (io, cert_chain) = match accept_tls(channel, &ftps_config).await {
-                                Ok(accepted) => accepted,
-                                Err(err) => {
+                            // Bounded: no command is read during the handshake, so nothing else would end
+                            // the session of a client that never ends it.
+                            let accepted = tokio::time::timeout(ftps_control_handshake_timeout, accept_tls(channel, &ftps_config)).await;
+                            let (io, cert_chain) = match accepted {
+                                Ok(Ok(accepted)) => accepted,
+                                Ok(Err(err)) => {
                                     slog::warn!(logger, "Closing control channel. Could not upgrade to TLS: {}", err);
+                                    return;
+                                }
+                                Err(_) => {
+                                    slog::warn!(
+                                        logger,
+                                        "Closing control channel. The TLS handshake after AUTH TLS did not end within {:?}",
+                                        ftps_control_handshake_timeout
+                                    );
                                     return;
                                 }
                             };

@@ -74,6 +74,7 @@ where
     ftps_required_data_chan: FtpsRequired,
     idle_session_timeout: std::time::Duration,
     data_timeouts: DataTimeouts,
+    ftps_control_handshake_timeout: Duration,
     listener_mode: ListenerMode,
     logger: slog::Logger,
     site_md5: SiteMd5,
@@ -110,6 +111,7 @@ where
     ftps_trust_store: PathBuf,
     idle_session_timeout: std::time::Duration,
     data_timeouts: DataTimeouts,
+    ftps_control_handshake_timeout: Duration,
     listener_mode: ListenerMode,
     logger: slog::Logger,
     site_md5: SiteMd5,
@@ -158,6 +160,7 @@ where
             collect_metrics: false,
             idle_session_timeout: Duration::from_secs(DEFAULT_IDLE_SESSION_TIMEOUT_SECS),
             data_timeouts: DataTimeouts::default(),
+            ftps_control_handshake_timeout: options::DEFAULT_FTPS_CONTROL_HANDSHAKE_TIMEOUT,
             listener_mode: ListenerMode::Legacy,
             logger: slog::Logger::root(slog_stdlog::StdLog {}.fuse(), slog::o!()),
             ftps_required_control_chan: options::DEFAULT_FTPS_REQUIRE,
@@ -240,6 +243,7 @@ where
             ftps_trust_store: self.ftps_trust_store,
             idle_session_timeout: self.idle_session_timeout,
             data_timeouts: self.data_timeouts,
+            ftps_control_handshake_timeout: self.ftps_control_handshake_timeout,
             listener_mode: self.listener_mode,
             logger: self.logger,
             site_md5: self.site_md5,
@@ -295,6 +299,7 @@ where
             collect_metrics: false,
             idle_session_timeout: Duration::from_secs(DEFAULT_IDLE_SESSION_TIMEOUT_SECS),
             data_timeouts: DataTimeouts::default(),
+            ftps_control_handshake_timeout: options::DEFAULT_FTPS_CONTROL_HANDSHAKE_TIMEOUT,
             listener_mode: ListenerMode::Legacy,
             logger: slog::Logger::root(slog_stdlog::StdLog {}.fuse(), slog::o!()),
             ftps_required_control_chan: options::DEFAULT_FTPS_REQUIRE,
@@ -385,6 +390,7 @@ where
             ftps_required_data_chan: self.ftps_required_data_chan,
             idle_session_timeout: self.idle_session_timeout,
             data_timeouts: self.data_timeouts,
+            ftps_control_handshake_timeout: self.ftps_control_handshake_timeout,
             listener_mode: self.listener_mode,
             logger: self.logger,
             site_md5: self.site_md5,
@@ -638,6 +644,29 @@ where
     /// ```
     pub fn ftps_data_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.data_timeouts.tls_handshake = timeout;
+        self
+    }
+
+    /// Sets how long the TLS handshake on the control connection, which follows the `234` reply to
+    /// `AUTH TLS`, may take. The default is 15 seconds.
+    ///
+    /// The server closes the control connection of a client that does not end the handshake in time: it
+    /// reads no command during the handshake, so neither the [idle session timeout](Self::idle_session_timeout)
+    /// nor a later command ends such a session otherwise.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use libunftp::ServerBuilder;
+    /// use std::time::Duration;
+    /// use unftp_sbe_fs::Filesystem;
+    ///
+    /// let server = ServerBuilder::new(Box::new(|| Filesystem::new("/tmp").unwrap()))
+    ///     .ftps("server.certs", "server.key")
+    ///     .ftps_control_handshake_timeout(Duration::from_secs(30));
+    /// ```
+    pub fn ftps_control_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.ftps_control_handshake_timeout = timeout;
         self
     }
 
@@ -1162,6 +1191,7 @@ where
             help_text: server.help_text.clone(),
             idle_session_timeout: server.idle_session_timeout,
             data_timeouts: server.data_timeouts,
+            ftps_control_handshake_timeout: server.ftps_control_handshake_timeout,
             passive_ports: server.passive_ports.clone(),
             passive_host: server.passive_host.clone(),
             logger: server.logger.new(slog::o!()),
@@ -1202,6 +1232,7 @@ where
             .field("ftps_trust_store", &self.ftps_trust_store)
             .field("idle_session_timeout", &self.idle_session_timeout)
             .field("data_timeouts", &self.data_timeouts)
+            .field("ftps_control_handshake_timeout", &self.ftps_control_handshake_timeout)
             .field("listener_mode", &self.listener_mode)
             .field("failed_logins_policy", &self.failed_logins_policy)
             .finish()
@@ -1230,6 +1261,7 @@ where
             .field("ftps_required_data_chan", &self.ftps_required_data_chan)
             .field("idle_session_timeout", &self.idle_session_timeout)
             .field("data_timeouts", &self.data_timeouts)
+            .field("ftps_control_handshake_timeout", &self.ftps_control_handshake_timeout)
             .field("listener_mode", &self.listener_mode)
             .field("failed_logins_policy", &self.failed_logins_policy)
             .finish()

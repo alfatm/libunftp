@@ -30,6 +30,9 @@ pub(crate) const DEFAULT_PASSIVE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(
 // slow or lossy one, where a lost packet costs a retransmission timeout of a second or more, and give a
 // client that never ends the handshake its 425 as soon as one that never connects gets it.
 pub(crate) const DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+// The same handshake on the control connection, after `AUTH TLS`: a client that has not ended it by then
+// is not going to.
+pub(crate) const DEFAULT_FTPS_CONTROL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A helper trait to customize how the server binds to ports
 #[async_trait]

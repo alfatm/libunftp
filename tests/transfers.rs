@@ -43,7 +43,7 @@ const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.p
 const IMPATIENT_ADDR: &str = "127.0.0.1:2159";
 
 /// The FTPS server, waiting only [`HASTE`] for a client to connect to a passive port and for it to end
-/// the TLS handshake on a data connection.
+/// the TLS handshake on a data connection or on the control connection.
 const HASTY_ADDR: &str = "127.0.0.1:2162";
 const HASTE: Duration = Duration::from_millis(500);
 
@@ -451,7 +451,10 @@ async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_time
         builder = builder.idle_session_timeout(secs);
     }
     if let Some(timeout) = data_timeouts {
-        builder = builder.passive_accept_timeout(timeout).ftps_data_handshake_timeout(timeout);
+        builder = builder
+            .passive_accept_timeout(timeout)
+            .ftps_data_handshake_timeout(timeout)
+            .ftps_control_handshake_timeout(timeout);
     }
     let server = builder.build().unwrap();
     server.listen(addr).await.unwrap();
@@ -1405,6 +1408,32 @@ async fn a_tls_handshake_that_does_not_end_in_time_gets_425() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tls_pasv_connect(addr).await).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A client that sends AUTH TLS and then never starts the handshake has its control connection closed once
+// the server's control handshake timeout runs out. The server reads no command during the handshake, and
+// the idle session timeout does not run then, so the session used to stay open for good. A client that
+// ends the handshake in time keeps its session, secured.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_tls_handshake_that_does_not_end_in_time_closes_the_connection() {
+    initialize();
+    let mut silent = Client::login_to(HASTY_ADDR).await;
+    silent.command("AUTH TLS", "234 Upgrading to TLS").await;
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(PATIENCE, silent.replies.read_to_end(&mut rest)).await;
+    closed.expect("the control connection is still open").unwrap();
+
+    let mut client = Client::login_to(HASTY_ADDR).await;
+    client.command("AUTH TLS", "234 Upgrading to TLS").await;
+    let stream = client.replies.into_inner().reunite(client.commands).unwrap();
+    let handshake = tls_connector().connect(ServerName::try_from("localhost").unwrap(), stream);
+    let secured = tokio::time::timeout(PATIENCE, handshake).await.expect("no TLS handshake in time").unwrap();
+    let (replies, mut commands) = tokio::io::split(secured);
+    commands.write_all(b"NOOP\r\n").await.unwrap();
+    let mut reply = String::new();
+    let read = tokio::time::timeout(PATIENCE, BufReader::new(replies).read_line(&mut reply)).await;
+    read.expect("no reply in time").unwrap();
+    assert_eq!(reply, "200 Successfully did nothing\r\n");
 }
 
 // A passive port the client does not connect to within the server's wait is closed, and the transfer
