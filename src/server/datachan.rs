@@ -258,6 +258,10 @@ const ABORTED_CALL_GRACE: Duration = Duration::from_secs(5);
 struct AbortedBackendCall {
     cancel: tokio::task::AbortHandle,
     ended: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// When the grace for the call runs out: [`ABORTED_CALL_GRACE`] after ABOR detached it. A transfer
+    /// that ABOR aborts while it waits for the call puts the call back with this deadline, so aborting
+    /// transfer after transfer does not extend the grace.
+    deadline: tokio::time::Instant,
 }
 
 impl AbortedBackendCall {
@@ -267,8 +271,18 @@ impl AbortedBackendCall {
             // The call's output and a panic in it are of no use any more: the transfer is answered.
             let _ = task.await;
         });
-        AbortedBackendCall { cancel, ended }
+        let deadline = tokio::time::Instant::now() + ABORTED_CALL_GRACE;
+        AbortedBackendCall { cancel, ended, deadline }
     }
+}
+
+/// How waiting for the backend call of an earlier aborted transfer ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// No call is left: it ended, was cancelled, or there was none.
+    Done,
+    /// ABOR aborted the transfer that waited. The call is kept again, for the next transfer.
+    Aborted,
 }
 
 impl Drop for AbortedBackendCall {
@@ -301,13 +315,22 @@ impl AbortedBackendCalls {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
-    /// Waits up to [`ABORTED_CALL_GRACE`] for the kept call to end, then cancels it, and returns once the
-    /// backend is done with it.
-    async fn settle(&self, logger: &slog::Logger) {
+    /// Waits for the kept call to end until its grace runs out, then cancels it, and returns once the
+    /// backend is done with it. If ABOR aborts the waiting transfer first, keeps the call again and
+    /// returns at once, so that the ABOR is answered without waiting for the backend.
+    async fn settle(&self, logger: &slog::Logger, abort: &mut AbortSubscription) -> Settled {
         let Some(mut call) = self.take() else {
-            return;
+            return Settled::Done;
         };
-        let ended = tokio::time::timeout(ABORTED_CALL_GRACE, &mut call.ended).await;
+        let ended = tokio::select! {
+            // A call that has ended needs no keeping, whether or not ABOR is waiting too.
+            biased;
+            ended = tokio::time::timeout_at(call.deadline, &mut call.ended) => ended,
+            () = abort.requested() => {
+                self.keep(call);
+                return Settled::Aborted;
+            }
+        };
         if ended.is_err() {
             slog::warn!(
                 logger,
@@ -318,6 +341,7 @@ impl AbortedBackendCalls {
             // A cancelled task drops the backend's future before its handle completes.
             (&mut call.ended).await;
         }
+        Settled::Done
     }
 
     /// Cancels the kept call, if any.
@@ -342,7 +366,8 @@ impl Drop for CancelAbortedCallOnExit {
 /// `None` at once: the backend's next write fails, and the backend ends in that task without the
 /// client waiting for it, as a backend may hold on to a download without writing to it. The task is
 /// kept in `aborted_calls`, so that the next transfer waits for it, or cancels it, before calling the
-/// backend.
+/// backend. An ABOR that arrived before, such as during the data connection's TLS handshake, closes the
+/// data connection and returns `None` without starting `send`.
 async fn until_sent_or_aborted<F>(
     send: F,
     closer: DataConnectionCloser,
@@ -353,6 +378,10 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    if abort.is_requested() {
+        closer.close();
+        return None;
+    }
     let mut sending = tokio::spawn(tracing::Instrument::in_current_span(send));
     let joined = tokio::select! {
         // When the transfer is done and ABOR is waiting too, the transfer keeps its result, and the ABOR
@@ -473,9 +502,16 @@ where
         let control_msg_tx = self.control_msg_tx.clone();
         let logger = self.logger.clone();
         // The backend call an aborted transfer before this one left running ends, or is cancelled, before
-        // this transfer calls the backend.
-        self.aborted_calls.settle(&logger).await;
-        let reply = self.execute_command(command, &mut abort).await;
+        // this transfer calls the backend. An ABOR meanwhile aborts this transfer without calling the
+        // backend at all.
+        let settled = self.aborted_calls.settle(&logger, &mut abort).await;
+        let reply = match settled {
+            Settled::Done => self.execute_command(command, &mut abort).await,
+            Settled::Aborted => {
+                slog::info!(logger, "Transfer {:?} aborted by the client before it started", command);
+                ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
+            }
+        };
         end_transfer(&control_msg_tx, &logger, abort.id(), reply).await;
     }
 
@@ -1189,7 +1225,7 @@ impl ListCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::{AbortedBackendCall, AbortedBackendCalls, abortable_writer, nlst_failure, wait_for_command};
+    use super::{ABORTED_CALL_GRACE, AbortedBackendCall, AbortedBackendCalls, Settled, abortable_writer, nlst_failure, wait_for_command};
     use crate::server::chancomms::{DataChanCmd, QueuedCommand, transfer_handle};
     use crate::storage::{Error, ErrorKind};
     use std::sync::Arc;
@@ -1280,9 +1316,37 @@ mod tests {
         });
         let calls = AbortedBackendCalls::default();
         calls.keep(AbortedBackendCall::new(call));
+        let (_handle, mut abort) = transfer_handle(2, true);
 
-        let settled = tokio::time::timeout(PATIENCE, async { tokio::join!(calls.settle(&logger), async { release.send(()).unwrap() }) }).await;
-        assert!(settled.is_ok(), "the call was not settled in time");
+        let settled = tokio::time::timeout(PATIENCE, async {
+            tokio::join!(calls.settle(&logger, &mut abort), async { release.send(()).unwrap() })
+        })
+        .await;
+        let (settled, ()) = settled.expect("the call was not settled in time");
+        assert_eq!(settled, Settled::Done);
         assert!(ended.load(Ordering::Relaxed), "the call was cancelled rather than waited for");
+    }
+
+    // ABOR for a transfer that waits for the backend call of an aborted one is answered at once, not once
+    // that call ends or its grace runs out. The call is kept again with the deadline it had, so a client
+    // that aborts transfer after transfer does not extend its grace, and the next transfer settles it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abor_while_waiting_for_an_aborted_call_keeps_the_call_and_its_deadline() {
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let call = AbortedBackendCall::new(tokio::spawn(std::future::pending::<()>()));
+        let deadline = call.deadline;
+        let calls = AbortedBackendCalls::default();
+        calls.keep(call);
+        let (handle, mut abort) = transfer_handle(2, true);
+
+        let settled = tokio::time::timeout(ABORTED_CALL_GRACE / 2, async {
+            tokio::join!(calls.settle(&logger, &mut abort), async { handle.abort() })
+        })
+        .await;
+        let (settled, ()) = settled.expect("the ABOR waited for the aborted call");
+        assert_eq!(settled, Settled::Aborted);
+        let kept = calls.take().expect("the aborted call was not kept again");
+        assert!(!kept.cancel.is_finished(), "the aborted call was cancelled");
+        assert_eq!(kept.deadline, deadline, "the aborted call got a new grace");
     }
 }

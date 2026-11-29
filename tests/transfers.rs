@@ -78,14 +78,66 @@ const SLOW_METADATA: &str = "slow-metadata";
 /// Opens the data connection at `addr` and secures it with TLS. The server takes the handshake only once
 /// it has the transfer command.
 async fn tls_pasv_connect(addr: SocketAddr) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    let handshake = tls_connector().connect(ServerName::try_from("localhost").unwrap(), data);
+    tokio::time::timeout(PATIENCE, handshake).await.expect("no TLS handshake in time").unwrap()
+}
+
+/// A TLS client that trusts the test server's certificate.
+fn tls_connector() -> TlsConnector {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(CA).unwrap() {
         roots.add(cert.unwrap()).unwrap();
     }
     let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let data = tcp_pasv_connect(addr).await.unwrap();
-    let handshake = TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("localhost").unwrap(), data);
-    tokio::time::timeout(PATIENCE, handshake).await.expect("no TLS handshake in time").unwrap()
+    TlsConnector::from(Arc::new(config))
+}
+
+/// The client's end of a data connection that tells through `answered` when the server first sends
+/// something, and from then on holds the client's writes until `release` fires. A TLS handshake through
+/// it stops once the server has answered the client's hello, with the server waiting for the client's
+/// last handshake message.
+struct HeldAfterServerAnswers {
+    stream: TcpStream,
+    answered: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Receiver<()>>,
+}
+
+impl AsyncRead for HeldAfterServerAnswers {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            let answered = this.answered.take();
+            if let Some(answered) = answered {
+                // A test that no longer waits for the answer has dropped the receiver.
+                let _ = answered.send(());
+            }
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for HeldAfterServerAnswers {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.answered.is_none()
+            && let Some(release) = this.release.as_mut()
+        {
+            std::task::ready!(Pin::new(release).poll(cx)).unwrap();
+            this.release = None;
+        }
+        Pin::new(&mut this.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
 }
 
 /// What a [`probe`] reports of the backend's work on a file.
@@ -799,6 +851,47 @@ async fn quit_cancels_an_aborted_download_the_backend_still_holds() {
     assert_eq!(next(&mut seen).await, Seen::Cancelled);
 }
 
+// ABOR for a transfer that waits for the backend call of an aborted download is answered at once with the
+// 426 and the 226, not once that call's grace runs out, and the backend never sees the aborted transfer.
+// The held call is still settled by the transfer after it. The listing's data connection is opened a
+// round trip before the LIST is read, so that the LIST finds it taken and waits for the held call when
+// the ABOR comes. Were the LIST read before the server took the connection, the ABOR would cancel it as
+// a transfer waiting for its data connection, which answers at once too: the test then passes without
+// the wait it is meant to cover.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_while_the_next_transfer_waits_for_an_aborted_call_is_answered_at_once() {
+    initialize();
+    let mut client = Client::login().await;
+    let (reports, mut seen) = mpsc::unbounded_channel();
+    let download = format!("{HELD}-download-held-past-abor.txt");
+    let _never_released = probe_reporting_to(&download, &reports);
+    let listing = format!("{HELD}-listing-aborted-while-waiting");
+    let _listing_probe = probe_reporting_to(&listing, &reports);
+
+    abort_held_download(&mut client, &download).await;
+    let addr = client.pasv().await;
+    let listed = tcp_pasv_connect(addr).await.unwrap();
+    client.command("NOOP", "200 Successfully did nothing").await;
+    client.command(&format!("LIST {listing}"), "150 Sending directory list").await;
+    client.send("ABOR").await;
+    let aborted = tokio::time::timeout(ABORTED_CALL_GRACE / 2, client.reply()).await;
+    assert_eq!(
+        aborted.expect("the ABOR waited for the aborted download"),
+        "426 Connection closed; transfer aborted"
+    );
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(read_to_end(listed).await, "", "ABOR closes the data connection");
+
+    let addr = client.pasv().await;
+    client.command("LIST empty", "150 Sending directory list").await;
+    let listed = tcp_pasv_connect(addr).await.unwrap();
+    let cancelled = tokio::time::timeout(ABORTED_CALL_GRACE + PATIENCE, seen.recv()).await;
+    assert_eq!(cancelled.expect("the held download was not cancelled in time"), Some(Seen::Cancelled));
+    assert_eq!(read_to_end(listed).await, "");
+    assert_eq!(client.reply().await, "226 Listed the directory");
+    assert!(untouched(&listing), "the backend saw the aborted listing");
+}
+
 // An ABOR right behind STOR aborts the upload whether it arrives before the server has taken the data
 // connection the client opened or after: the 150 is followed by the 426 and the 226, and no other reply.
 // The backend either never sees the upload or sees its read fail.
@@ -1221,6 +1314,49 @@ async fn failed_tls_handshake_on_the_data_connection_gets_425() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tls_pasv_connect(addr).await).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// ABOR read while the data connection's TLS handshake is in progress aborts the download before it
+// starts: once the handshake is done, the download gets 426 and the ABOR 226, and the backend never sees
+// it. The client holds its last handshake message until the server has counted the ABOR, which the reply
+// to the STAT behind it shows. The download after it settles any backend call the aborted one left, so
+// the backend has seen the aborted download by then if it was started at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_during_the_data_connections_tls_handshake_starts_no_backend_call() {
+    initialize();
+    let mut client = Client::login_to(FTPS_ADDR).await;
+    client.command("PBSZ 0", "200 OK").await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    let name = format!("{HELD}-download-aborted-in-handshake.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let (answered, server_answered) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let data = HeldAfterServerAnswers {
+        stream: tcp_pasv_connect(addr).await.unwrap(),
+        answered: Some(answered),
+        release: Some(released),
+    };
+    let handshake = tokio::spawn(tls_connector().connect(ServerName::try_from("localhost").unwrap(), data));
+    tokio::time::timeout(PATIENCE, server_answered)
+        .await
+        .expect("the server did not answer the hello in time")
+        .unwrap();
+    client.send("ABOR").await;
+    client.stat().await;
+    release.send(()).unwrap();
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    // The handshake may well have ended in a closed connection: the server closes it on ABOR.
+    let _ = tokio::time::timeout(PATIENCE, handshake).await.expect("the handshake did not end in time");
+
+    let addr = client.pasv().await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(tls_pasv_connect(addr).await).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert!(untouched(&name), "the backend saw the download aborted during the handshake");
 }
 
 // STOU stores a new file under a name the server picks, so a REST before it has nothing to resume, and

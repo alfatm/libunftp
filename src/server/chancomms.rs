@@ -81,6 +81,11 @@ impl AbortSubscription {
             std::future::pending::<()>().await;
         }
     }
+
+    /// Tells if an ABOR has been counted for the transfer by now.
+    pub fn is_requested(&self) -> bool {
+        *self.aborts.borrow() > 0
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]
