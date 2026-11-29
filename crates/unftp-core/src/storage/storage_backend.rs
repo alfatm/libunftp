@@ -327,24 +327,33 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// Writes all bytes from `input` to `path`, beginning at `start_pos`, and returns the number of
     /// bytes written.
     ///
-    /// `start_pos` is the offset at which the first byte read from `input` belongs; the bytes
-    /// before it are kept:
+    /// `start_pos` is the offset at which the first byte read from `input` belongs. The bytes
+    /// before it are kept, and the file ends at the last byte written: what the file held from
+    /// `start_pos` on is discarded, so a resumed upload leaves no tail of the old file behind.
     ///
     /// - `STOR` and `STOU` pass 0: the file is created, or written over from its start.
     /// - `STOR` after `REST <n>` passes `n`. `REST` is accepted only when this backend advertises
     ///   [`FEATURE_RESTART`].
     /// - `APPE` passes the length [`metadata`](Self::metadata) reported for the file, or 0 when it
-    ///   answered [`ErrorKind::PermanentFileNotAvailable`]. `APPE` is accepted whatever the backend
-    ///   advertises, so a backend that cannot write at a nonzero offset must refuse one rather than
-    ///   write from 0, which would replace the file.
+    ///   answered [`ErrorKind::PermanentFileNotAvailable`]. That length is read before the
+    ///   transfer begins, so a write that lands on the file in between is not counted in it.
+    ///   `APPE` is accepted whatever the backend advertises, so a backend that cannot write at a
+    ///   nonzero offset must refuse one, for example with [`ErrorKind::CommandNotImplemented`],
+    ///   rather than write from 0, which would replace the file.
     ///
-    /// `input` reaches EOF when the client closes the data connection after the last byte. When
-    /// the client aborts the transfer with `ABOR`, the next read from `input` fails with
-    /// [`std::io::ErrorKind::ConnectionAborted`] instead, as does every read after it, so that the
-    /// backend can tell an aborted upload from a finished one and discard what it received. The
-    /// server answers an aborted upload with `426` whatever `put` returns. A read that fails
-    /// otherwise, as when the connection is reset, carries the data connection's error; return an
-    /// error then, and the server answers with its kind's reply.
+    /// `input` reaches EOF when the client closes the data connection after the last byte. Over
+    /// FTPS, EOF comes only with the client's TLS `close_notify`: a connection closed without it
+    /// fails the read with [`std::io::ErrorKind::UnexpectedEof`], since the upload may have been
+    /// cut short.
+    ///
+    /// A read that fails with [`std::io::ErrorKind::ConnectionAborted`] means that the transfer did
+    /// not finish: the client sent `ABOR`, or the network aborted the connection. Discard what was
+    /// received then. After `ABOR` every later read fails the same way, and the server answers the
+    /// upload with `426` whatever `put` returns. `ABOR` reaches the upload only through `input`,
+    /// so one that arrives after `input` has reached EOF finds the upload finished, and the server
+    /// answers it by what `put` returns. A read that fails otherwise, as when the connection is
+    /// reset, carries the data connection's error; return an error then, and the server answers
+    /// with its kind's reply.
     async fn put<P: AsRef<Path> + Send + Debug, R: tokio::io::AsyncRead + Send + Sync + Unpin + 'static>(
         &self,
         user: &User,
