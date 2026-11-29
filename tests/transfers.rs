@@ -780,19 +780,31 @@ async fn a_late_connection_to_a_replaced_passive_port_is_closed() {
 }
 
 // A data connection the client opened and then replaced with another one, before sending a transfer
-// command, can get no command any more. It is closed, rather than left open waiting for one. The NOOP
-// gives the server time to take the connection before the PASV that replaces it, which is the order this
-// test is about; a connection taken only after the PASV is closed too.
+// command, can get no command any more. It is closed, rather than left open waiting for one. The server
+// opens an active-mode data connection before it answers the PORT, so the connection is taken before the
+// PASV that replaces it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_data_connection_replaced_before_its_command_is_closed() {
     initialize();
     let mut client = Client::login().await;
 
-    let addr = client.pasv().await;
-    let data = tcp_pasv_connect(addr).await.unwrap();
-    client.command("NOOP", "200 Successfully did nothing").await;
+    let (active, port) = active_listener().await;
+    client.command(&port, "200 PORT command successful").await;
+    let data = accept(&active).await;
     client.pasv().await;
     assert_eq!(read_to_end(data).await, "", "the replaced data connection is closed");
+}
+
+// A data connection the client opened, with no transfer command for it, does not keep the control
+// connection from timing out: only a transfer in progress does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_data_connection_does_not_hold_off_the_idle_timeout() {
+    initialize();
+    let mut client = Client::login_to(IMPATIENT_ADDR).await;
+
+    let addr = client.pasv().await;
+    let _data = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(client.reply().await, "221 Session timed out. Closing control connection");
 }
 
 // The control connection does not time out while its transfer is in progress, however long the transfer
