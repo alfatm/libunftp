@@ -12,6 +12,7 @@ pub struct Error {
     kind: ErrorKind,
     #[source]
     source: Option<BoxError>,
+    reply_text: Option<String>,
 }
 
 impl Error {
@@ -25,7 +26,22 @@ impl Error {
         Error {
             kind,
             source: Some(error.into()),
+            reply_text: None,
         }
+    }
+
+    /// Sets the text of the reply the client is sent, in place of the fixed text of the kind's reply.
+    /// The reply code is still the kind's. A control character in `text` (a CR or LF would end the
+    /// reply line and let the rest pass for another reply) is sent as U+FFFD.
+    pub fn with_reply_text(mut self, text: impl Into<String>) -> Error {
+        let text: String = text.into();
+        self.reply_text = Some(text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect());
+        self
+    }
+
+    /// Returns the text set by [`with_reply_text`](Self::with_reply_text), if any.
+    pub fn reply_text(&self) -> Option<&str> {
+        self.reply_text.as_deref()
     }
 
     /// Returns the kind that determines how the server reports this failure to the FTP client.
@@ -41,7 +57,11 @@ impl Error {
 
 impl From<ErrorKind> for Error {
     fn from(kind: ErrorKind) -> Error {
-        Error { kind, source: None }
+        Error {
+            kind,
+            source: None,
+            reply_text: None,
+        }
     }
 }
 
@@ -101,4 +121,18 @@ pub enum ErrorKind {
     /// return this from its `StorageBackend::rmd` implementation.
     #[display("502 Command not implemented")]
     CommandNotImplemented,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, ErrorKind};
+
+    #[test]
+    fn a_reply_text_is_kept_on_one_line() {
+        let named = Error::from(ErrorKind::TransientFileNotAvailable).with_reply_text("locked by Ayşe");
+        assert_eq!(named.reply_text(), Some("locked by Ayşe"));
+        let forged = Error::from(ErrorKind::TransientFileNotAvailable).with_reply_text("Olga\r\n226 Done");
+        assert_eq!(forged.reply_text(), Some("Olga\u{fffd}\u{fffd}226 Done"));
+        assert_eq!(Error::from(ErrorKind::LocalError).reply_text(), None);
+    }
 }
