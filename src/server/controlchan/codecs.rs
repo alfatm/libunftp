@@ -5,7 +5,7 @@ use super::{
     line_parser,
 };
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use std::io::Write;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -13,19 +13,49 @@ use tokio_util::codec::{Decoder, Encoder};
 // limit (vsftpd uses 4096); without one, a client could make the buffer grow until the idle timeout.
 const MAX_LINE_LENGTH: usize = 8192;
 
+// Telnet's "interpret as command" byte (RFC 854). The control connection is a Telnet connection
+// (RFC 959, section 4.1.3), so every 0xFF a client sends starts a Telnet command: a byte 0xFF in a
+// command's text is sent doubled. 0xFF never occurs in UTF-8, so no command loses a byte to this.
+const IAC: u8 = 0xFF;
+// The Telnet commands that are followed by an option byte: WILL, WONT, DO and DONT.
+const NEGOTIATION: std::ops::RangeInclusive<u8> = 0xFB..=0xFE;
+
+// Where the Telnet decoding of the control connection stands between two reads: a Telnet command
+// can be split across them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Telnet {
+    // Reading the command line's text.
+    Text,
+    // After an IAC: the next byte names the command.
+    Command,
+    // After IAC WILL, WONT, DO or DONT: the next byte is the option.
+    Option,
+}
+
 // FTPCodec implements tokio's `Decoder` and `Encoder` traits for the control channel, that we'll
 // use to decode FTP commands and encode their responses.
+//
+// The decoder takes the Telnet commands out of the incoming bytes before it splits them into
+// lines. A client interrupts a transfer with Telnet's "Interrupt Process" and "Synch" (IAC IP,
+// IAC DM) before ABOR (RFC 959, section 4.1.3), lftp by default; over TLS they arrive inside the
+// TLS stream, and this decoder runs after TLS, so it sees them either way. Every Telnet command
+// is dropped: the server acts on the ABOR that follows IP and the Synch, and the other commands
+// mean nothing on an FTP control connection. Option negotiation (IAC WILL, WONT, DO, DONT and the
+// option) is ignored and not answered, as lftp ignores a server's, since no FTP client asks for an
+// option; IAC IAC is the byte 0xFF.
 pub struct FtpCodec {
-    // Stored index of the next index to examine for a '\n' character. This is used to optimize
-    // searching. For example, if `decode` was called with `abc`, it would hold `3`, because that
-    // is the next index to examine. The next time `decode` is called with `abcde\n`, we will only
-    // look at `de\n` before returning.
-    next_index: usize,
+    // The text of the command line read so far, without its Telnet commands.
+    line: BytesMut,
+    // Where the Telnet decoding stands after the last byte taken into `line`.
+    telnet: Telnet,
 }
 
 impl FtpCodec {
     pub fn new() -> Self {
-        FtpCodec { next_index: 0 }
+        FtpCodec {
+            line: BytesMut::new(),
+            telnet: Telnet::Text,
+        }
     }
 }
 
@@ -35,19 +65,51 @@ impl Decoder for FtpCodec {
     type Item = Result<Command, ControlChanError>;
     type Error = ControlChanError;
 
-    // Here we decode the incoming bytes into a meaningful command. We'll split on newlines, and
-    // parse the resulting line using `Command::parse()`. This method will be called by tokio.
+    // Here we decode the incoming bytes into a meaningful command. We take bytes up to and
+    // including the first '\n' of the command's text and parse the line using `Command::parse()`;
+    // the bytes after it stay in `buf` (after AUTH TLS they are the client's TLS handshake). This
+    // method will be called by tokio.
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if let Some(newline_offset) = buf[self.next_index..].iter().position(|b| *b == b'\n') {
-            let newline_index = newline_offset + self.next_index;
-            let line = buf.split_to(newline_index + 1);
-            self.next_index = 0;
+        let mut taken = 0;
+        let mut line_ended = false;
+        for &byte in buf.iter() {
+            taken += 1;
+            self.telnet = match (self.telnet, byte) {
+                (Telnet::Text, IAC) => Telnet::Command,
+                (Telnet::Text, _) => {
+                    self.line.extend_from_slice(&[byte]);
+                    line_ended = byte == b'\n';
+                    Telnet::Text
+                }
+                (Telnet::Command, IAC) => {
+                    self.line.extend_from_slice(&[IAC]);
+                    Telnet::Text
+                }
+                (Telnet::Command, _) if NEGOTIATION.contains(&byte) => Telnet::Option,
+                (Telnet::Command, _) | (Telnet::Option, _) => Telnet::Text,
+            };
+            if line_ended || self.line.len() > MAX_LINE_LENGTH {
+                break;
+            }
+        }
+        buf.advance(taken);
+        if line_ended {
+            let line = self.line.split();
             Ok(Some(line_parser::parse(line).map_err(ControlChanError::from)))
-        } else if buf.len() > MAX_LINE_LENGTH {
+        } else if self.line.len() > MAX_LINE_LENGTH {
             Err(ControlChanErrorKind::CommandLineTooLong.into())
         } else {
-            self.next_index = buf.len();
             Ok(None)
+        }
+    }
+
+    // The connection ended. A command line cut off by the end, or a Telnet command, is an error,
+    // as tokio's default answers bytes left in `buf`: this decoder keeps them in `line` instead.
+    fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.decode(buf)? {
+            Some(item) => Ok(Some(item)),
+            None if self.line.is_empty() && self.telnet == Telnet::Text => Ok(None),
+            None => Err(std::io::Error::other("bytes remaining on stream").into()),
         }
     }
 }
@@ -116,5 +178,74 @@ mod tests {
         buf.extend_from_slice(b"a");
         let err = codec.decode(&mut buf).unwrap_err();
         assert!(matches!(err.kind(), ControlChanErrorKind::CommandLineTooLong));
+    }
+
+    fn decode_one(bytes: &[u8]) -> Command {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::from(bytes);
+        codec.decode(&mut buf).unwrap().expect("a whole line").unwrap()
+    }
+
+    // lftp sends Telnet's Interrupt Process and Synch before ABOR (RFC 959, section 4.1.3).
+    #[test]
+    fn decode_drops_telnet_interrupt_and_synch_before_abor() {
+        assert_eq!(decode_one(b"\xff\xf4\xff\xf2ABOR\r\n"), Command::Abor);
+    }
+
+    #[test]
+    fn decode_drops_telnet_commands_inside_a_line() {
+        // NOP, Are You There and Go Ahead between the bytes of a command and its argument.
+        assert_eq!(decode_one(b"DE\xff\xf1LE \xff\xf6a\xff\xf9b\r\n"), Command::Dele { path: "ab".to_string() });
+    }
+
+    #[test]
+    fn decode_ignores_telnet_option_negotiation() {
+        // WILL, WONT, DO and DONT each take the option byte after them, here bytes that would
+        // otherwise be text.
+        assert_eq!(decode_one(b"\xff\xfbA\xff\xfcB\xff\xfdC\xff\xfeDNOOP\r\n"), Command::Noop);
+    }
+
+    // A doubled IAC is one byte 0xFF of the command's text. It is not UTF-8, so the path parser
+    // reads it as one U+FFFD (it reads every path lossily).
+    #[test]
+    fn decode_turns_a_doubled_iac_into_one_byte_0xff() {
+        assert_eq!(
+            decode_one(b"DELE a\xff\xffb\r\n"),
+            Command::Dele {
+                path: "a\u{FFFD}b".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn decode_reads_a_telnet_command_split_across_reads() {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::new();
+        for chunk in [&b"\xff"[..], b"\xf4\xff", b"\xfb", b"N", b"NOOP\r", b"\n"] {
+            assert!(codec.decode(&mut buf).unwrap().is_none());
+            buf.extend_from_slice(chunk);
+        }
+        assert_eq!(codec.decode(&mut buf).unwrap().unwrap().unwrap(), Command::Noop);
+    }
+
+    // After AUTH TLS the bytes behind the command line are the client's TLS handshake; the control
+    // loop hands them to the TLS acceptor, so the decoder must not take them.
+    #[test]
+    fn decode_leaves_the_bytes_after_a_line_in_the_buffer() {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::from(&b"AUTH TLS\r\n\x16\x03\x01\xff\xf4"[..]);
+        assert!(codec.decode(&mut buf).unwrap().unwrap().is_ok());
+        assert_eq!(buf, &b"\x16\x03\x01\xff\xf4"[..]);
+    }
+
+    #[test]
+    fn decode_eof_refuses_a_cut_off_line() {
+        for bytes in [&b"NOOP"[..], b"\xff", b"\xff\xfb"] {
+            let mut codec = FtpCodec::new();
+            let mut buf = BytesMut::from(bytes);
+            assert!(codec.decode_eof(&mut buf).is_err(), "{bytes:?}");
+        }
+        let mut codec = FtpCodec::new();
+        assert!(codec.decode_eof(&mut BytesMut::from(&b"\xff\xf1"[..])).unwrap().is_none());
     }
 }
