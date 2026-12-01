@@ -2,6 +2,11 @@
 
 ### Unreleased
 
+- libunftp: Keep at most one active-mode connection in flight per session. The `PORT`, `PASV` or `EPSV` that sets up
+  the next data connection, and the end of the session, now end the connection the last `PORT` was opening and close
+  its socket; a transfer command waiting for it gets `425`, once. Each `PORT` used to start a connection that ran
+  until the passive accept timeout, so a client sending `PORT` in a loop to a port of its own that drops the
+  server's SYN had the server hold a socket for each, until the process ran out of file descriptors.
 - libunftp: Refuse `PORT` to a port below 1024 with `500`, as RFC 2577 (section 3) recommends and vsftpd and ProFTPD
   do. With active mode on, a client could have the server send the bytes of a file it chose to a privileged service
   on the client's address, or one its NAT forwards there.

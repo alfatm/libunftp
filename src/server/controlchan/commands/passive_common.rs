@@ -31,24 +31,28 @@ use tokio::task::AbortHandle;
 
 const BIND_RETRIES: u8 = 10;
 
-/// The port a session's last `PASV` or `EPSV` listens on in the legacy listener mode, shared by the
-/// session, the task that waits for the client on it, and the control loop, which closes it as it ends.
+/// The port a session's last `PASV` or `EPSV` listens on in the legacy listener mode, or the connection its
+/// last `PORT` is opening to the client, shared by the session, the task that waits for the client, and
+/// the control loop, which closes it as it ends.
 ///
 /// A session holds at most one: the `PASV`, `EPSV` or `PORT` that sets up the next data connection closes
 /// it, as does the end of the session. A `PASV` or `EPSV` closes it before it binds the next port, so that
 /// a range of a single port serves each of a session's `PASV` in turn. Closing drops the listener at once,
 /// under the slot's lock, so that the port is closed before the client is told of the next one or reads
-/// the end of its control connection, and ends the task that waits on it. Without this, every port a
-/// session replaced stayed bound until its wait ran out, and a client sending `PASV` in a loop kept the
-/// whole range bound.
+/// the end of its control connection, and ends the task that waits on it, or the one still connecting to
+/// the client. Without this, every port a session replaced stayed bound until its wait ran out, and a
+/// client sending `PASV` in a loop kept the whole range bound; a client sending `PORT` in a loop to a port
+/// of its own that drops the server's SYN had the server hold a socket for each until its wait ran out, as
+/// many as the process may open.
 #[derive(Clone, Default)]
 pub(crate) struct PassiveListener(Arc<std::sync::Mutex<Option<Listening>>>);
 
 struct Listening {
     // The id of the data connection the listener was opened for.
     data_conn: u64,
-    listener: TcpListener,
-    // The task waiting for the client on the listener, once spawned.
+    // None for a `PORT`, whose task connects to the client rather than waits on a port.
+    listener: Option<TcpListener>,
+    // The task waiting for the client on the listener, or connecting to it, once spawned.
     task: Option<AbortHandle>,
 }
 
@@ -83,6 +87,17 @@ impl PassiveListener {
 
     /// Holds `listener`, opened for the data connection `data_conn`, in place of the one held before.
     fn open(&self, data_conn: u64, listener: TcpListener) {
+        self.hold(data_conn, Some(listener));
+    }
+
+    /// Holds the place of the connection a `PORT` opens to the client for the data connection `data_conn`,
+    /// in place of the listener or connection held before, so that the next data connection or the end of
+    /// the session ends the task opening it, once that task is recorded with [`Self::waited_on_by`].
+    pub(crate) fn connect(&self, data_conn: u64) {
+        self.hold(data_conn, None);
+    }
+
+    fn hold(&self, data_conn: u64, listener: Option<TcpListener>) {
         let replaced = self.lock().replace(Listening {
             data_conn,
             listener,
@@ -91,9 +106,9 @@ impl PassiveListener {
         Self::end(replaced);
     }
 
-    /// Records `task` as the one waiting on the listener of `data_conn`, unless that listener has been
-    /// closed since, in which case the task finds it closed and ends by itself.
-    fn waited_on_by(&self, data_conn: u64, task: AbortHandle) {
+    /// Records `task` as the one waiting on the listener of `data_conn`, or connecting for it, unless that
+    /// has been closed since, in which case the task finds it closed, or has ended, by itself.
+    pub(crate) fn waited_on_by(&self, data_conn: u64, task: AbortHandle) {
         let mut held = self.lock();
         if let Some(listening) = held.as_mut().filter(|listening| listening.data_conn == data_conn) {
             listening.task = Some(task);
@@ -105,18 +120,23 @@ impl PassiveListener {
     async fn accept(&self, data_conn: u64) -> Option<io::Result<TcpStream>> {
         std::future::poll_fn(|cx| {
             let mut held = self.lock();
-            let Some(listening) = held.as_ref().filter(|listening| listening.data_conn == data_conn) else {
+            let listener = held
+                .as_ref()
+                .filter(|listening| listening.data_conn == data_conn)
+                .and_then(|listening| listening.listener.as_ref());
+            let Some(listener) = listener else {
                 return Poll::Ready(None);
             };
-            let accepted = ready!(listening.listener.poll_accept(cx));
+            let accepted = ready!(listener.poll_accept(cx));
             *held = None;
             Poll::Ready(Some(accepted.map(|(socket, _)| socket)))
         })
         .await
     }
 
-    /// Closes the listener of `data_conn` from the task waiting on it, unless it has been replaced.
-    fn close_own(&self, data_conn: u64) {
+    /// Closes the listener of `data_conn` from the task waiting on it, or forgets the connection the task
+    /// was opening once it is open or given up, unless it has been replaced.
+    pub(crate) fn close_own(&self, data_conn: u64) {
         let mut held = self.lock();
         if held.as_ref().is_some_and(|listening| listening.data_conn == data_conn) {
             *held = None;

@@ -1779,6 +1779,85 @@ async fn port_to_a_client_that_never_answers_gets_425_for_its_transfer() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
+/// How many of this host's sockets are connecting to the loopback `port` with their SYN not yet answered,
+/// as Linux lists them.
+#[cfg(target_os = "linux")]
+fn connecting_to(port: u16) -> usize {
+    let remote = format!(":{port:04X}");
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let syn_sent = |line: &&str| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.get(2).is_some_and(|addr| addr.ends_with(&remote)) && fields.get(3) == Some(&"02")
+    };
+    table.lines().skip(1).filter(syn_sent).count()
+}
+
+/// Waits until `expected` sockets are connecting to `port`, as [`connecting_to`] counts them.
+#[cfg(target_os = "linux")]
+async fn until_connecting_to(port: u16, expected: usize) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while connecting_to(port) != expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} connections to {port}, not {expected}",
+            connecting_to(port)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// A session has at most one active-mode connection in flight. The PORT, PASV or EPSV that sets up the next
+// data connection, and the end of the session, end the one the last PORT was opening and close its socket.
+// Each PORT used to start a connection that ran until the passive accept timeout, so a client sending PORT
+// in a loop to a port of its own that drops the SYN had the server hold a socket for each, up to the file
+// descriptors the process may open. The server here waits 15 seconds, past the test's patience. Linux
+// only, for the full accept queue that drops the SYN and for the socket table.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_ends_the_connection_the_previous_one_was_opening() {
+    initialize();
+    let mut client = Client::login().await;
+    let (listener, _queued, port) = unanswering_listener().await;
+    let target = listener.local_addr().unwrap().port();
+
+    for _ in 0..3 {
+        client.command(&port, "200 PORT command successful").await;
+        until_connecting_to(target, 1).await;
+    }
+    client.pasv().await;
+    until_connecting_to(target, 0).await;
+
+    client.command(&port, "200 PORT command successful").await;
+    until_connecting_to(target, 1).await;
+    drop(client);
+    until_connecting_to(target, 0).await;
+}
+
+// A transfer command waiting for the connection a PORT was opening, which the next PORT ends, gets 425 once,
+// before the reply to that PORT, and the new data connection carries the next transfer. The ended
+// connection's own wait, which ran out by the NOOP, answers nothing more. Linux only, as above.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_waiting_for_a_replaced_port_gets_425_once() {
+    initialize();
+    let mut client = Client::login_to(HASTY_ADDR).await;
+    let (_listener, _queued, stalled) = unanswering_listener().await;
+
+    client.command(&stalled, "200 PORT command successful").await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    let (active, port) = active_listener().await;
+    client.send(&port).await;
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+    assert_eq!(client.reply().await, "200 PORT command successful");
+
+    let data = accept(&active).await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(data).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    tokio::time::sleep(HASTE * 2).await;
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
 // A data connection the client refuses after PORT is given up as one that does not open in time: the PORT
 // is answered 200, as it is before the server connects, and the transfer command 425. RFC 959 lists no 425
 // among the replies to PORT, which got it. The refusal may land while the RETR is handled, and the 425 then
