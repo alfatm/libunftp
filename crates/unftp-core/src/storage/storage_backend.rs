@@ -385,6 +385,16 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// server answers it by what `put` returns: a read after EOF returns EOF again, whatever arrived
     /// in between, a stall included.
     ///
+    /// After `ABOR` or a stall, the server waits for `put` to return for 5 seconds at most. A call
+    /// still running then is cancelled (its future dropped), and the upload is answered `426` once it
+    /// is. Dropping the future recalls only the work done inside it: a write already handed to a
+    /// blocking thread or a remote store can still land after the client has been told the upload
+    /// failed, and may by then overwrite a file the client deleted or replaced. A backend that must
+    /// never let that happen stages the upload apart from its target and publishes it with one final,
+    /// atomic step (a rename, a commit) taken inside the future, and stops any task or thread of its
+    /// own when the future is dropped. A call cancelled while it writes in place leaves under the
+    /// target whatever it had written.
+    ///
     /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte was read from
     /// `input` for the server's data stall timeout, and the server has closed the data connection.
     /// The clock runs from the data connection's opening and from each read that returns bytes, so
@@ -393,9 +403,9 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// socket's buffer. The transfer did not finish, as after `ABOR`, and what was received may be kept
     /// or discarded alike: every later read fails with `TimedOut`, and the server answers the upload
     /// with `426` whatever `put` returns. The server tells `input` of the stall only, so the data
-    /// connection closes at the next read, and the `426` waits for `put` to return. A `put` that reads
-    /// no more after the stall, as one that has read to EOF and is finishing its write, keeps its
-    /// result: the server answers it by what `put` returns.
+    /// connection closes at the next read, and the `426` waits for `put` to return. The clock stops
+    /// once `input` has reached EOF: the time `put` then takes to finish its write is no stall,
+    /// however long, and the server answers it by what `put` returns.
     ///
     /// A read that fails otherwise, as when the connection is reset, carries the data connection's
     /// error; return an error then, and the server answers with its kind's reply.

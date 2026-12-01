@@ -24,6 +24,23 @@
 - libunftp: Keep an upload finished once its reader has returned EOF. A backend that read again after EOF, as a
   framing layer or a `read_to_end` after a `read_exact` does, got `ConnectionAborted` when `ABOR` or a data stall
   came in between, and the whole upload was answered `426` as if cut short. Such a read now returns EOF again.
+- libunftp: Hold an `ABOR` sent behind the first one of a transfer until the transfer ends, like any other command,
+  and answer it then as an `ABOR` with no transfer in progress. Each used to be counted for a `226` kept until the
+  transfer's end, so a client streaming `ABOR` while the backend finished an upload grew the session's memory
+  without bound; now the cap on held commands stops reading the control connection.
+- libunftp: Wait for a backend's `put` after `ABOR` or a data stall cut the upload short only for the grace an aborted
+  download gets (5 seconds), then cancel the call (drop its future) and, once it is dropped, answer the upload with
+  `426` and the `ABOR` with `226`. The server stops waiting then; what the backend does inside the dropped future
+  is recalled with it, but a write it already handed to a thread or a remote store may still land, so the `put`
+  documentation now tells a backend to stage an upload and publish it in one atomic step. A `put` that never
+  returned held the session forever, with the `ABOR` unanswered and the idle timeout off. `APPE`'s size lookup runs
+  under `ABOR` and the stall timeout too, so an `ABOR` sent during it is answered at once.
+- libunftp: End a session's transfer whenever its control connection ends, not only on `QUIT`: on the client's
+  close, the idle timeout, a closing error, a failed handler or the server's shutdown, a transfer command still
+  waiting for its data connection is cancelled and a transfer in progress is aborted, as RFC 959 has an unexpected
+  close do; the backend call of a download or a listing so aborted is cancelled at once, an upload's after the
+  grace `ABOR` gives it. A data connection the client opened afterwards to a passive port still ran the upload with
+  no one to answer it.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's
@@ -96,9 +113,11 @@
   transfer is; it was answered at once, ahead of the transfer's reply (a `227` to `PASV` before the `226`). A command
   whose reply comes from a task of its own (`SIZE`, `MDTM`, `MD5`, `DELE`, `MKD`, `RNFR` and the like) is caught when
   that reply arrives during the transfer. `ABOR` and `STAT` without a path are still answered at once.
-- libunftp: `QUIT` sent while a transfer command waits for its data connection cancels that transfer, answered with
-  `426` before the `221`, rather than leaving it to start under a closed session if the data connection opened as
-  `QUIT` was handled.
+- libunftp: `QUIT` sent while a transfer command waits for its data connection waits for that transfer, as during a
+  transfer (RFC 959, section 4.1.1): the transfer runs once the data connection opens, or gets `425` once its wait
+  runs out, and the `221` follows its reply; the idle timeout does not close the session meanwhile. `ABOR` sent
+  behind such a `QUIT` cancels the transfer at once. A `QUIT` pipelined behind the next transfer command during a
+  transfer used to cancel that next transfer with `426`.
 - libunftp: Close an idle session with `421 Session timed out. Closing control connection` (RFC 959, section 4.2),
   rather than with `221`, the reply to `QUIT`.
 - libunftp: Answer `CWD`, `RMD`, `RNTO` and `QUIT` when the reply of a command answered from a task of its own
@@ -164,13 +183,14 @@
   source, counts as a stall. A `RETR`, `LIST`, `NLST` or `MLSD` that stalls, under TLS too, is answered
   `426 Data connection stalled; transfer aborted` and its data connection closed at once. A `STOR`, `APPE` or
   `STOU` that stalls has its data connection closed at the backend's next read, which fails, and gets the same
-  `426` once the backend returns, whatever it makes of the failure; one whose backend reads no more, as when it
-  has read to EOF and is storing the file, keeps its result. A download whose client stopped reading, or an
+  `426` once the backend returns, whatever it makes of the failure. An upload stops counting once the backend has
+  read it to EOF: the time the backend then takes to store it is no stall, however long, and only `ABOR` or the
+  end of the session cuts it short. A download whose client stopped reading, or an
   upload whose client sent nothing, held the transfer, and the session, open for good, since a transfer in
   progress holds off the idle session timeout.
 - unftp-core: Document that a stalled transfer's reads in `StorageBackend::put`, and writes in `get_into`, fail
-  with `TimedOut`, that the time the backend spends without reading or writing counts toward the stall, and that
-  the server answers it with `426` whatever the backend returns.
+  with `TimedOut`, that the time the backend spends without reading or writing counts toward the stall until `put`
+  has read `input` to EOF, and that the server answers it with `426` whatever the backend returns.
 - unftp-core: Add `Error::with_reply_text`, the text of the reply a storage error is answered with; the reply code
   stays its kind's. Every storage error was answered with its kind's fixed text, so a backend could not say why it
   refused: a file another client holds locked read `File not found`, without the holder. A control character in the

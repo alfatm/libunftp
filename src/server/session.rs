@@ -303,6 +303,18 @@ where
         true
     }
 
+    /// Ends the session's transfer as its control loop ends: a transfer command still waiting for its data
+    /// connection is cancelled, so that the connection is closed if the client opens it later, and a
+    /// transfer in progress is aborted as by ABOR. RFC 959 (section 4.1.1, QUIT) has an unexpected close of
+    /// the control connection take the effective action of an abort; with no one to answer, a transfer left
+    /// to run would hold the backend, and a data port still listening keeps the session alive.
+    pub(crate) fn abort_transfer_on_exit(&mut self) {
+        let cancelled = self.cancel_queued_transfer();
+        if !cancelled && let Some(transfer) = self.transfer.as_ref() {
+            transfer.abort();
+        }
+    }
+
     /// Gives up on the data connection `data_conn`, or on the session's last one if `None`, which the
     /// client did not open in time or opened from an address the session does not accept, unless the
     /// client has opened it or set up another one since. A transfer command waiting for it is cancelled
