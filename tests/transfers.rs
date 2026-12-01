@@ -69,6 +69,11 @@ const MAPPED_ADDR: &str = "[::ffff:127.0.0.1]:2173";
 const PROXIED_ADDR: &str = "127.0.0.1:2174";
 const PROXIED_CONTROL_PORT: u16 = 2121;
 
+/// A server of its own, started by the test that shuts it down, given [`SHUTDOWN_GRACE`] to do so.
+const SHUTDOWN_ADDR: &str = "127.0.0.1:2175";
+/// Far longer than a test waits for the shutdown.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -2417,6 +2422,48 @@ async fn an_upload_read_to_its_end_is_stored_after_the_control_connection_ends()
     assert!(disturbed.is_err(), "the commit was disturbed: {disturbed:?}");
     release.send(()).expect("the commit was cancelled");
     committed_once_released(&mut seen).await;
+}
+
+// A graceful shutdown ends every control loop at once, which aborts a transfer in progress, but an upload
+// the backend has read to its end is complete: the shutdown waits, within its grace period, for the backend
+// to store it, rather than complete while the backend is halfway through, the host then exiting under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graceful_shutdown_waits_for_an_upload_read_to_its_end() {
+    initialize();
+    let (shut_down, shutdown_indicator) = oneshot::channel::<()>();
+    let server = ServerBuilder::new(Box::new(|| TestStorage))
+        .authenticator(Arc::new(TestAuthenticator {}))
+        .greeting("Welcome test")
+        .shutdown_indicator(async move {
+            // The test dropping the sender shuts the server down too.
+            let _ = shutdown_indicator.await;
+            libunftp::options::Shutdown::new().grace_period(SHUTDOWN_GRACE)
+        })
+        .build()
+        .unwrap();
+    let mut listening = tokio::spawn(server.listen(SHUTDOWN_ADDR));
+    let mut client = Client::login_to(SHUTDOWN_ADDR).await;
+    let name = format!("{COMMITTING}-graceful-shutdown.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+
+    shut_down.send(()).unwrap();
+    closed_by_the_server(&mut client).await;
+    let completed = tokio::time::timeout(PAST_THE_GRACE, &mut listening).await;
+    assert!(completed.is_err(), "the shutdown completed while the backend stored the upload: {completed:?}");
+    assert_eq!(seen.try_recv(), Err(mpsc::error::TryRecvError::Empty), "the commit was disturbed");
+    release.send(()).expect("the commit was cancelled");
+    committed_once_released(&mut seen).await;
+    let completed = tokio::time::timeout(PATIENCE, listening).await;
+    let listened = completed.expect("the shutdown did not complete once the upload was stored").unwrap();
+    assert!(listened.is_ok(), "the shutdown did not complete gracefully: {listened:?}");
 }
 
 // A client may pipeline its next transfer and QUIT during a transfer: PASV, RETR and QUIT are all held

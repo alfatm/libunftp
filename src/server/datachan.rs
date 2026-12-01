@@ -3,6 +3,7 @@
 use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::server::controlchan::{Reply, ReplyCode};
 use crate::server::session::{GaveUp, Session, SharedSession};
+use crate::server::shutdown;
 use crate::{
     auth::UserDetail,
     storage::{Error, ErrorKind, Metadata, StorageBackend},
@@ -406,17 +407,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
 /// Cancelled, a backend that stores in a task of its own would store the file after the client was told
 /// the upload failed, and one that stores inside `put` would be stopped halfway through. This holds once
 /// the control loop has ended too: its end aborts the transfer as ABOR does, and `put` ends in this task
-/// with no one to answer, one call for the session's one transfer.
+/// with no one to answer, one call for the session's one transfer. Until `put` returns, `shutdown_hold`
+/// keeps the server's graceful shutdown waiting for it, up to the shutdown's grace period; the control
+/// loop ends as the shutdown begins, so a commit would otherwise be dropped halfway as the host exits.
 ///
 /// An upload cut short before its end is still waited for, as the backend may end on the failed read,
 /// but only for [`ABORTED_CALL_GRACE`]: a backend that holds on past it, such as one waiting on a remote
 /// store, would hold the transfer, and with it the session, forever. The call is then cancelled, and the
 /// upload is answered for the cut only once the backend has dropped it: the client is told the upload
 /// failed, so it must not land afterwards, after the client has, say, deleted the file. A call that
-/// returns as it is cancelled keeps its output.
+/// returns as it is cancelled keeps its output. Such a call lets `shutdown_hold` go as the cut comes.
 async fn until_complete_or_cut<F>(
     put: F,
     cutter: ReaderCutter,
+    shutdown_hold: Option<shutdown::Hold>,
     abort: &mut AbortSubscription,
     stall: &StallWatch,
     logger: &slog::Logger,
@@ -438,8 +442,12 @@ where
             "The upload had reached its end when {:?} came; waiting for the backend to store it",
             cut
         );
-        return Ok(backend_call_output(putting.await));
+        let stored = backend_call_output(putting.await);
+        drop(shutdown_hold);
+        return Ok(stored);
     }
+    // The call is cancelled after the grace anyway, so the shutdown need not wait for it.
+    drop(shutdown_hold);
     let ended = tokio::time::timeout(ABORTED_CALL_GRACE, &mut putting).await;
     if let Ok(joined) = ended {
         return Ok(backend_call_output(joined));
@@ -931,6 +939,7 @@ where
             mut abort,
             cwd,
             data_tls,
+            shutdown_hold,
         } = queued;
         // The client may have changed directory or protection level since it opened the data connection.
         // The TLS handshake on the data connection waits for the command, so it follows the command's
@@ -948,7 +957,7 @@ where
         // backend at all.
         let settled = self.aborted_calls.settle(&logger, &mut abort).await;
         let reply = match settled {
-            Settled::Done => self.execute_command(command, &mut abort).await,
+            Settled::Done => self.execute_command(command, shutdown_hold, &mut abort).await,
             Settled::Aborted => {
                 slog::info!(logger, "Transfer {:?} aborted by the client before it started", command);
                 ControlChanMsg::CommandChannelReply(transfer_aborted_reply())
@@ -957,13 +966,14 @@ where
         end_transfer(&control_msg_tx, &logger, abort.id(), reply).await;
     }
 
-    /// Runs the transfer command and tells what to answer it with.
+    /// Runs the transfer command and tells what to answer it with. Only an upload keeps `shutdown_hold`:
+    /// the end of the control loop cuts any other transfer short at once.
     #[tracing_attributes::instrument]
-    async fn execute_command(self, cmd: DataChanCmd, abort: &mut AbortSubscription) -> ControlChanMsg {
+    async fn execute_command(self, cmd: DataChanCmd, shutdown_hold: Option<shutdown::Hold>, abort: &mut AbortSubscription) -> ControlChanMsg {
         match cmd {
             DataChanCmd::Retr { path, start_pos } => self.exec_retr(path, start_pos, abort).await,
-            DataChanCmd::Stor { path, start_pos } => self.exec_stor(path, start_pos, abort).await,
-            DataChanCmd::Appe { path } => self.exec_appe(path, abort).await,
+            DataChanCmd::Stor { path, start_pos } => self.exec_stor(path, start_pos, shutdown_hold, abort).await,
+            DataChanCmd::Appe { path } => self.exec_appe(path, shutdown_hold, abort).await,
             DataChanCmd::List { path, .. } => self.exec_list_variant(path, ListCommand::List, abort).await,
             DataChanCmd::Nlst { path } => self.exec_list_variant(path, ListCommand::Nlst, abort).await,
             DataChanCmd::Mlsd { path } => self.exec_mlsd(path, abort).await,
@@ -1073,7 +1083,7 @@ where
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_stor(self, path: String, start_pos: u64, abort: &mut AbortSubscription) -> ControlChanMsg {
+    async fn exec_stor(self, path: String, start_pos: u64, shutdown_hold: Option<shutdown::Hold>, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.cwd.join(path);
 
         let input = Self::reader(self.socket, self.ftps_mode, "stor", self.tls_handshake_timeout, abort).await;
@@ -1092,7 +1102,7 @@ where
         let cut = Arc::new(OnceLock::new());
         let (input, cutter) = abortable_reader(input, Arc::clone(&cut), stall.clone());
         let put = Self::put(&self.storage, &self.user, input, path.clone(), start_pos);
-        let put_result = until_complete_or_cut(put, cutter, abort, &stall, &self.logger).await;
+        let put_result = until_complete_or_cut(put, cutter, shutdown_hold, abort, &stall, &self.logger).await;
         let duration = start_time.elapsed();
         let put_result = match put_result {
             Ok(put_result) => put_result,
@@ -1150,7 +1160,7 @@ where
     }
 
     #[tracing_attributes::instrument]
-    async fn exec_appe(self, path: String, abort: &mut AbortSubscription) -> ControlChanMsg {
+    async fn exec_appe(self, path: String, shutdown_hold: Option<shutdown::Hold>, abort: &mut AbortSubscription) -> ControlChanMsg {
         let path = self.cwd.join(&path);
 
         // Append at the current file size, or at 0 when the file does not exist. Any other failure
@@ -1194,7 +1204,7 @@ where
         let cut = Arc::new(OnceLock::new());
         let (input, cutter) = abortable_reader(input, Arc::clone(&cut), stall.clone());
         let put = Self::put(&self.storage, &self.user, input, path.clone(), start_pos);
-        let put_result = until_complete_or_cut(put, cutter, abort, &stall, &self.logger).await;
+        let put_result = until_complete_or_cut(put, cutter, shutdown_hold, abort, &stall, &self.logger).await;
         let duration = start_time.elapsed();
         let put_result = match put_result {
             Ok(put_result) => put_result,
@@ -1844,6 +1854,7 @@ mod tests {
             abort,
             cwd: "/".into(),
             data_tls: false,
+            shutdown_hold: None,
         }
     }
 
@@ -1928,7 +1939,7 @@ mod tests {
         let (_handle, mut abort) = transfer_handle(1, true);
         let logger = slog::Logger::root(slog::Discard, slog::o!());
 
-        let put_result = tokio::time::timeout(PATIENCE, until_complete_or_cut(put, cutter, &mut abort, &stall, &logger)).await;
+        let put_result = tokio::time::timeout(PATIENCE, until_complete_or_cut(put, cutter, None, &mut abort, &stall, &logger)).await;
         assert_eq!(put_result.expect("the stalled upload was not cut short"), Ok(Err(std::io::ErrorKind::TimedOut)));
         assert_eq!(cut.get(), Some(&Cut::Stalled));
     }

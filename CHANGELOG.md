@@ -28,7 +28,10 @@
   EOF: the server waits for it however long it takes, answers the upload by what it returns, and an `ABOR` sent
   meanwhile with `226` after that. An `ABOR` during a commit longer than 5 seconds used to cancel the call and
   answer `426`, so a backend that stored the file in a task of its own kept it while the client was told the
-  upload failed, and one that stored it inside `put` was stopped halfway.
+  upload failed, and one that stored it inside `put` was stopped halfway. A graceful shutdown waits for such a
+  `put` too, within its grace period: `Server::listen` returns `Ok` only once the call has returned, and past the
+  grace returns its shutdown error with the call still running, which a host that then exits drops halfway. It
+  used to report the shutdown complete at once, while the backend was still storing the file.
 - libunftp: Hold an `ABOR` sent behind the first one of a transfer until the transfer ends, like any other command,
   and answer it then as an `ABOR` with no transfer in progress. Each used to be counted for a `226` kept until the
   transfer's end, so a client streaming `ABOR` while the backend finished an upload grew the session's memory

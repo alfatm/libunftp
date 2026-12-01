@@ -278,7 +278,8 @@ where
         .control_msg_tx(control_msg_tx.clone())
         .data_timeouts(data_timeouts)
         .control_connection(control_connection)
-        .failed_logins(failed_logins);
+        .failed_logins(failed_logins)
+        .shutdown_hold(shutdown.hold());
     if let Some(b) = binder.lock().unwrap().take() {
         session = session.binder(b);
     }
@@ -468,7 +469,11 @@ where
                     },
                     _ = shutdown.listen() => {
                         slog::info!(logger, "Closing open control connection because of shutdown signal");
-                        // TODO: Do we want to wait a bit for a data transfer to complete i.e. session.transfer_in_progress() is true?
+                        // The loop ends at once, aborting a transfer in progress as any end of the control
+                        // connection does. An upload already read to its end is not cut short by that: its
+                        // transfer's shutdown hold keeps the shutdown waiting, within its grace period, until
+                        // the backend has stored it. Any other transfer is cut short, so waiting for it here
+                        // would only hold the shutdown up.
                         Some(Ok(Event::InternalMsg(ControlChanMsg::ExitControlLoop)))
                     }
                 }

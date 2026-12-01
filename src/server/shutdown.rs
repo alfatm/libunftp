@@ -53,6 +53,14 @@ impl Notifier {
     }
 }
 
+/// Keeps a graceful shutdown from completing while it is held, as a [`Listener`] does, for work that must
+/// end before the server reports the shutdown complete but outlives the listener it was taken from. The
+/// shutdown still ends when its grace period runs out.
+#[derive(Debug, Clone)]
+pub(crate) struct Hold {
+    _held: mpsc::Sender<()>,
+}
+
 // Listener listens for shutdown notifications
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -66,6 +74,12 @@ impl Listener {
     /// Returns `true` if the shutdown signal has been received.
     pub(crate) fn is_shutdown(&self) -> bool {
         self.shutdown
+    }
+
+    /// A hold on the shutdown, which keeps it from completing until dropped; `None` for a listener
+    /// subscribed once the shutdown had begun, which holds nothing either.
+    pub(crate) fn hold(&self) -> Option<Hold> {
+        self.shutdown_complete_tx.clone().map(|held| Hold { _held: held })
     }
 
     /// Receive the shutdown notice, waiting if necessary.

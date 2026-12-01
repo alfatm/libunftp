@@ -390,7 +390,10 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// Once `input` has returned EOF, the server never cancels `put`: it waits for it however long
     /// it takes, answers the upload by what it returns, and an `ABOR` received meanwhile with `226`
     /// after that. When the control connection ends meanwhile, `put` still runs to its end, with no
-    /// one left to answer.
+    /// one left to answer. A graceful shutdown of the server waits for it too, for the shutdown's
+    /// grace period at most: the server reports the shutdown complete only once `put` has returned.
+    /// Past the grace, the server reports that the grace expired with `put` still running, and a host
+    /// that then exits drops it halfway, as a cancel would (see below).
     ///
     /// After `ABOR` or a stall cut an upload short before its end, the server waits for `put` to
     /// return for 5 seconds at most. A call still running then is cancelled (its future dropped), and
