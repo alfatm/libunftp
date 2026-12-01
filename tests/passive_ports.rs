@@ -143,6 +143,31 @@ async fn a_session_holds_one_passive_port_however_many_pasv_it_sends() {
     assert_ne!(other.pasv().await.port(), last);
 }
 
+// A PASV closes the port the session holds before it binds the next one, so a range of a single port serves
+// a session's second PASV: it is answered with that same port, which then carries the transfer.
+#[tokio::test(flavor = "current_thread")]
+async fn a_range_of_one_port_serves_a_sessions_second_pasv() {
+    const PORT: u16 = 2238;
+    const CONTENT: &str = "carried by the second PASV's port";
+    let name = format!("libunftp-passive-ports-{}.txt", std::process::id());
+    let file = std::env::temp_dir().join(&name);
+    std::fs::write(&file, CONTENT).unwrap();
+    let addr = serve(Settings::passive_ports(PORT..=PORT)).await;
+    let mut client = Client::login(addr).await;
+
+    assert_eq!(client.pasv().await.port(), PORT);
+    let data_addr = client.pasv().await;
+    assert_eq!(data_addr.port(), PORT);
+    let mut data = TcpStream::connect(data_addr).await.unwrap();
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut received = String::new();
+    let read = tokio::time::timeout(PATIENCE, data.read_to_string(&mut received)).await;
+    read.expect("the transfer did not end in time").unwrap();
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(received, CONTENT);
+}
+
 // A session's passive port is closed as the session ends, before the client reads the end of its
 // control connection, rather than waiting for its client until the accept timeout runs out.
 #[tokio::test(flavor = "current_thread")]

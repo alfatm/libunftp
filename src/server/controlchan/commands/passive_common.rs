@@ -35,10 +35,12 @@ const BIND_RETRIES: u8 = 10;
 /// session, the task that waits for the client on it, and the control loop, which closes it as it ends.
 ///
 /// A session holds at most one: the `PASV`, `EPSV` or `PORT` that sets up the next data connection closes
-/// it, as does the end of the session. Closing drops the listener at once, under the slot's lock, so that
-/// the port is closed before the client is told of the next one or reads the end of its control
-/// connection, and ends the task that waits on it. Without this, every port a session replaced stayed
-/// bound until its wait ran out, and a client sending `PASV` in a loop kept the whole range bound.
+/// it, as does the end of the session. A `PASV` or `EPSV` closes it before it binds the next port, so that
+/// a range of a single port serves each of a session's `PASV` in turn. Closing drops the listener at once,
+/// under the slot's lock, so that the port is closed before the client is told of the next one or reads
+/// the end of its control connection, and ends the task that waits on it. Without this, every port a
+/// session replaced stayed bound until its wait ran out, and a client sending `PASV` in a loop kept the
+/// whole range bound.
 #[derive(Clone, Default)]
 pub(crate) struct PassiveListener(Arc<std::sync::Mutex<Option<Listening>>>);
 
@@ -62,10 +64,14 @@ impl PassiveListener {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Closes the listener, if one is open, and ends the task waiting on it.
-    pub(crate) fn close(&self) {
+    /// Closes the listener, if one is open, and ends the task waiting on it. Returns the id of the data
+    /// connection it was opened for: the task that would have given that connection up once its wait ran
+    /// out is ended with it.
+    pub(crate) fn close(&self) -> Option<u64> {
         let closed = self.lock().take();
+        let data_conn = closed.as_ref().map(|listening| listening.data_conn);
         Self::end(closed);
+        data_conn
     }
 
     fn end(closed: Option<Listening>) {
@@ -222,23 +228,32 @@ where
     S::Metadata: Metadata,
     T: LegacyReplyProducer<S, U>,
 {
-    let (listener, accept_timeout) = {
+    let (socket, accept_timeout, replaced) = {
         let mut session = args.session.lock().await;
-        let listener = match session.binder {
+        // The port the session holds is closed before the next one is bound, so that it is free for this
+        // command: in a range of one port, the second PASV of a session would otherwise find it taken.
+        let replaced = session.passive_listener.close();
+        let socket = match session.binder {
             Some(ref mut binder) => binder.bind(args.local_addr.ip(), args.passive_ports.clone()).await,
             _ => try_port_range(args.local_addr, args.passive_ports.clone()),
         };
-        (listener, session.data_timeouts.passive_accept)
+        (socket, session.data_timeouts.passive_accept, replaced)
     };
-    let listener = match listener {
-        Err(_) => return Ok(Reply::new(ReplyCode::CantOpenDataConnection, "No data connection established")),
-        Ok(l) => l,
+    let opened = match socket {
+        Err(_) => Ok(None),
+        Ok(socket) => listen_and_reply(cmd, &args, socket).await.map(Some),
     };
-    let listener = listener.listen(1024)?;
-
-    let port = listener.local_addr()?.port();
-
-    let reply = cmd.build_reply(&args, port).await?;
+    let positive = matches!(&opened, Ok(Some((_, reply))) if reply.is_positive());
+    if !positive && let Some(data_conn) = replaced {
+        // Closing the replaced port ended the task that would have given up its data connection once its
+        // wait ran out, and no new data connection replaces it: a transfer command waiting for it is
+        // answered 425 here instead.
+        datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
+    }
+    let (listener, reply) = match opened? {
+        None => return Ok(Reply::new(ReplyCode::CantOpenDataConnection, "No data connection established")),
+        Some(opened) => opened,
+    };
     if reply.is_positive() {
         let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone()).await;
         let (told, passive_listener) = {
@@ -277,6 +292,20 @@ where
     }
 
     Ok(reply)
+}
+
+/// Listens on `socket`, bound for a passive port, and builds the reply that names its port.
+async fn listen_and_reply<S, U, T>(cmd: &T, args: &CommandContext<S, U>, socket: TcpSocket) -> Result<(TcpListener, Reply), ControlChanError>
+where
+    U: UserDetail + 'static,
+    S: StorageBackend<U> + 'static,
+    S::Metadata: Metadata,
+    T: LegacyReplyProducer<S, U>,
+{
+    let listener = socket.listen(1024)?;
+    let port = listener.local_addr()?.port();
+    let reply = cmd.build_reply(args, port).await?;
+    Ok((listener, reply))
 }
 
 // For delegated mode, we prepare the session and let the listener loop know (via channel) that it

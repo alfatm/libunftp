@@ -112,9 +112,10 @@
   learned of it, and the client's next transfer got `425`.
 - libunftp: In the legacy listener mode, a session holds at most one passive port. The `PASV`, `EPSV` or `PORT`
   that sets up the next data connection closes the port the last `PASV` or `EPSV` opened before it is answered,
-  and the end of the session closes it too, so a late connection to a replaced port is refused. Each replaced port
-  stayed bound until its wait ran out, so one client sending `PASV` in a loop could keep the whole passive range
-  bound, and every other session got `425`.
+  and the end of the session closes it too, so a late connection to a replaced port is refused. A `PASV` or `EPSV`
+  closes it before it binds its own, so a passive range of a single port serves each `PASV` of a session. Each
+  replaced port stayed bound until its wait ran out, so one client sending `PASV` in a loop could keep the whole
+  passive range bound, and every other session got `425`.
 - libunftp: Close the control connection of a client that reads no reply for the idle session timeout, once the
   connection's buffers are full. The write waited for good, and with it the session and its passive port: the
   idle timer does not run during a write, and the port's wait starts once its reply is written. A port is now
