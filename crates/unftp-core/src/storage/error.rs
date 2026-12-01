@@ -32,10 +32,11 @@ impl Error {
 
     /// Sets the text of the reply the client is sent, in place of the fixed text of the kind's reply.
     /// The reply code is still the kind's. A control character in `text` (a CR or LF would end the
-    /// reply line and let the rest pass for another reply) is sent as U+FFFD.
+    /// reply line and let the rest pass for another reply) is sent as U+FFFD; a tab, which ends no
+    /// line, is sent as it is.
     pub fn with_reply_text(mut self, text: impl Into<String>) -> Error {
         let text: String = text.into();
-        self.reply_text = Some(text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect());
+        self.reply_text = Some(text.chars().map(|c| if c.is_control() && c != '\t' { '\u{fffd}' } else { c }).collect());
         self
     }
 

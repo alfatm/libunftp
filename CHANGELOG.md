@@ -2,6 +2,15 @@
 
 ### Unreleased
 
+- libunftp: End a `REST` offset with `LIST`, `NLST` and `MLSD` too, as `RETR`, `STOR`, `STOU` and `APPE` end it,
+  whether or not the listing starts. A `REST` applies to the transfer command right after it (RFC 959, section
+  4.1.3), but only the file transfers cleared it, so `REST 100`, `LIST`, `RETR f` started the download at byte 100.
+- libunftp: Send a control character in a reply line's text as U+FFFD, in every reply, single-line or multi-line; a
+  tab, which ends no line, passes. A file name with a CR or LF in it (Linux allows `a\r\n200 ok`) listed by
+  `STAT <path>` ended the reply line early, and the rest passed for a reply of its own, which the client matched to
+  its next command. The same holds for a `Reply` from a custom `SITE` handler and any other reply text: a line break
+  inside it is no longer sent; a reply of several lines is a `Reply::MultiLine` with one item per line. A greeting
+  with a CR or LF in it is refused by `ServerBuilder::build`, as `help_text` already was.
 - libunftp: With FTPS required on the data channel, refuse `EPSV` and `PORT` without `PROT P` with `534`, as `PASV`
   was, and refuse `RETR`, `STOR`, `STOU`, `APPE`, `LIST`, `NLST` and `MLSD` whenever `PROT P` is not in force, with
   `521` "data connection cannot be opened with this PROT setting" (RFC 4217, section 10.2), the new
@@ -11,8 +20,7 @@
   every user but `anonymous` with `FtpsRequired::Accounts`, which before checked only `PASV`, and let it through on a
   TLS control channel without `PROT P`. `Accounts` now looks only at `PROT P`: a user on a plain control channel who
   sends `PROT P` (accepted whenever TLS is configured) is let through, where before it was refused. A transfer command
-  so refused ends a `REST` offset, as an accepted `RETR`, `STOR`, `STOU` or `APPE` does, rather than leave it to the
-  next transfer.
+  so refused ends a `REST` offset, as an accepted one does, rather than leave it to the next transfer.
 - libunftp: Run a transfer in the working directory and under the protection level in force when its command was
   given. A client that opened the data connection and then sent `CWD` or `PROT` had its transfer read or write in the
   directory, and with the protection, in force when the data connection opened.

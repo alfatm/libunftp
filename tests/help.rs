@@ -60,8 +60,8 @@ async fn help_reply(addr: &str) -> Vec<String> {
 async fn help_text_default_is_unchanged() {
     tokio::spawn(serve(DEFAULT_ADDR, None));
     let reply = help_reply(DEFAULT_ADDR).await;
-    assert_eq!(reply[0], "214-Help:");
-    assert!(reply.iter().any(|l| l.starts_with("Powered by libunftp: ")), "{reply:?}");
+    let powered = format!("Powered by libunftp: {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(reply, ["214-Help:", powered.as_str(), "214 View the docs at: https://unftp.rs/"]);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -91,6 +91,18 @@ fn help_text_rejects_lone_lf() {
     let builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap())).help_text(["Start\n214 End", "Last"]);
 
     assert!(builder.build().is_err(), "HELP text must not contain a line feed");
+}
+
+#[test]
+fn greeting_rejects_a_line_break() {
+    // The greeting is one line of the 220 reply: a line break would leave the rest for the first command.
+    let root = std::env::temp_dir();
+    let builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap())).greeting("Welcome\r\n230 Logged in");
+    assert!(builder.build().is_err(), "the greeting must not contain a line break");
+
+    let root = std::env::temp_dir();
+    let builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap())).greeting("Welcome\tto FTP");
+    assert!(builder.build().is_ok(), "a greeting with a tab is one line");
 }
 
 #[test]
