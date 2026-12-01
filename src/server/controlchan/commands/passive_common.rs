@@ -94,7 +94,8 @@ impl PassiveListener {
     /// Records `task` as the one waiting on the listener of `data_conn`, unless that listener has been
     /// closed since, in which case the task finds it closed and ends by itself.
     fn waited_on_by(&self, data_conn: u64, task: AbortHandle) {
-        if let Some(listening) = self.lock().as_mut().filter(|listening| listening.data_conn == data_conn) {
+        let mut held = self.lock();
+        if let Some(listening) = held.as_mut().filter(|listening| listening.data_conn == data_conn) {
             listening.task = Some(task);
         }
     }
