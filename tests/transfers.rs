@@ -95,6 +95,10 @@ const HELD_ENTRIES: [&str; 3] = ["first.txt", "second.txt", "third.txt"];
 /// Like [`HELD`], and `get_into` and `put` panic once the probe releases them.
 const PANICKING: &str = "held-panicking";
 
+/// Like [`WATCHED`], and once `put`'s reader fails, `put` holds until the probe releases it, reporting
+/// [`Seen::Cancelled`] if it is dropped first: a backend that does not end an upload cut short.
+const STUCK: &str = "stuck";
+
 /// `metadata` of a file whose name starts with this reports to the [`probe`] that it was called, then
 /// holds until the probe releases it, then finds no file: its error reports [`Seen::Answered`] once the
 /// server is done with it.
@@ -413,7 +417,7 @@ impl StorageBackend<DefaultUser> for TestStorage {
         if name.starts_with(REFUSED) {
             return Err(Error::from(ErrorKind::PermissionDenied));
         }
-        if !name.starts_with(WATCHED) && !name.starts_with(HELD) {
+        if !name.starts_with(WATCHED) && !name.starts_with(HELD) && !name.starts_with(STUCK) {
             return Ok(tokio::io::copy(&mut input, &mut tokio::io::sink()).await?);
         }
         let probe = take_probe(path.as_ref());
@@ -433,6 +437,12 @@ impl StorageBackend<DefaultUser> for TestStorage {
             }
         };
         probe.seen.send(Seen::Ended(ended.as_ref().map(|n| *n).map_err(|err| err.kind()))).unwrap();
+        if name.starts_with(STUCK) && ended.is_err() {
+            let cancelled = ReportCancel(Some(probe.seen.clone()));
+            hold(probe.release, &probe.seen).await;
+            cancelled.disarm();
+            return Err(Error::from(ErrorKind::ConnectionClosed));
+        }
         let total = ended.map_err(|err| Error::new(ErrorKind::ConnectionClosed, err))?;
         if name.starts_with(HELD) {
             hold(probe.release, &probe.seen).await;
@@ -1952,10 +1962,11 @@ async fn abor_during_the_data_connections_tls_handshake_keeps_the_upload_from_th
 // An upload ABOR aborted before the backend's put was called never reaches put, on a plain data connection
 // too: a backend may cut the file down as it opens it (unftp-sbe-fs does), before its first read fails, so
 // put called after the ABOR would lose the file's content. The APPE's backend holds the size lookup it
-// starts with until the ABOR has been read, which the STAT behind it shows, as STAT is answered during a
-// transfer in the order it was sent. The data connection was opened before the APPE, so the transfer is in
-// progress from the APPE on, and the ABOR is counted for it rather than cancelling a transfer waiting for
-// its data connection.
+// starts with, and the ABOR is answered with 426 and 226 at once, during that lookup, rather than once the
+// backend answers it, which a backend that holds the lookup would never do. The lookup, let go afterwards,
+// ends without the upload reaching put, and what it returned is dropped once the session ends. The data connection was opened before the APPE, so the transfer
+// is in progress from the APPE on, and the ABOR is counted for it rather than cancelling a transfer
+// waiting for its data connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_aborted_before_put_is_called_never_reaches_put() {
     initialize();
@@ -1968,11 +1979,14 @@ async fn an_upload_aborted_before_put_is_called_never_reaches_put() {
     client.command(&format!("APPE {name}"), "150 Ready to receive data").await;
     assert_eq!(next(&mut looking_up).await, Seen::Started);
     client.send("ABOR").await;
-    client.stat().await;
-    release_lookup.send(()).unwrap();
     assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
     assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+    client.command("NOOP", "200 Successfully did nothing").await;
+    release_lookup.send(()).unwrap();
+    assert_eq!(next(&mut looking_up).await, Seen::PolledWhileHeld);
+    client.command("QUIT", "221 Bye!").await;
+    assert_eq!(next(&mut looking_up).await, Seen::Answered, "the lookup's result was kept past the session");
     assert_eq!(PUT_AT.lock().unwrap().get(&name), None, "put was called for the aborted upload");
 }
 
@@ -2198,4 +2212,32 @@ async fn abors_streamed_during_an_upload_wait_behind_the_first() {
         assert_eq!(client.reply().await, "226 Data channel already closed", "reply to ABOR {abor} behind the cap");
     }
     assert_eq!(client.reply().await, "200 Successfully did nothing");
+}
+
+// A backend that does not end an upload cut short by ABOR holds neither the transfer nor the session: the
+// server waits for it only for the grace an aborted download gets, then answers the upload with 426 and
+// the ABOR with 226, and the session goes on. The backend's call is cancelled as the session ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_the_backend_holds_after_abor_is_answered_within_the_grace() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{STUCK}-upload-held-after-abor.txt");
+    let (mut seen, _never_released) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"partial").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+
+    client.send("ABOR").await;
+    assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
+    let mut aborted = String::new();
+    let read = tokio::time::timeout(ABORTED_CALL_GRACE + PATIENCE, client.replies.read_line(&mut aborted)).await;
+    read.expect("the upload was not answered within the grace").unwrap();
+    assert_eq!(aborted, "426 Connection closed; transfer aborted\r\n");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    client.command("NOOP", "200 Successfully did nothing").await;
+    client.command("QUIT", "221 Bye!").await;
+    assert_eq!(next(&mut seen).await, Seen::Cancelled);
 }

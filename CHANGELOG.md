@@ -6,6 +6,11 @@
   and answer it then as an `ABOR` with no transfer in progress. Each used to be counted for a `226` kept until the
   transfer's end, so a client streaming `ABOR` while the backend finished an upload grew the session's memory
   without bound; now the cap on held commands stops reading the control connection.
+- libunftp: Wait for a backend's `put` after `ABOR` or a data stall cut the upload short only for the grace an aborted
+  download gets (5 seconds), then answer the upload with `426` and the `ABOR` with `226`, and leave the call to be
+  cancelled by the next transfer or the end of the session. A `put` that never returned held the session forever,
+  with the `ABOR` unanswered and the idle timeout off. `APPE`'s size lookup runs under `ABOR` and the stall timeout
+  too, so an `ABOR` sent during it is answered at once.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's
