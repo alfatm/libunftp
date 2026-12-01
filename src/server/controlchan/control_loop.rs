@@ -301,6 +301,7 @@ where
         // The control channel event loop
         slog::info!(logger, "Starting control loop");
         let _cancel_aborted_call = CancelAbortedCallOnExit(aborted_calls);
+        let _abort_transfer = AbortTransferOnExit(shared_session.clone());
         // The commands read while a transfer is in progress that would be answered before the transfer,
         // out of the order the client sent them in, in the order they were read. They wait here until the
         // transfer's final reply is written, and are then handled one a round, as if read then; the end of
@@ -557,6 +558,36 @@ where
     });
 
     Ok(jh)
+}
+
+/// Ends the session's transfer as the control loop ends, whichever way it ends: QUIT, the end of the control
+/// connection, the idle timeout, an error that closes the connection, a failed handler, the server's
+/// shutdown, or a panic. See [`Session::abort_transfer_on_exit`].
+struct AbortTransferOnExit<Storage, User>(SharedSession<Storage, User>)
+where
+    User: UserDetail + 'static,
+    Storage: StorageBackend<User> + 'static,
+    Storage::Metadata: Metadata;
+
+impl<Storage, User> Drop for AbortTransferOnExit<Storage, User>
+where
+    User: UserDetail + 'static,
+    Storage: StorageBackend<User> + 'static,
+    Storage::Metadata: Metadata,
+{
+    fn drop(&mut self) {
+        let locked = self.0.try_lock();
+        if let Ok(mut session) = locked {
+            session.abort_transfer_on_exit();
+            return;
+        }
+        // Another task holds the session for a moment, such as a data connection being taken up: the
+        // transfer is ended once it lets go. A runtime that is gone takes the session's tasks with it.
+        let session = Arc::clone(&self.0);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { session.lock().await.abort_transfer_on_exit() });
+        }
+    }
 }
 
 /// Tells if a command read while a transfer is in progress is handled at once rather than after the

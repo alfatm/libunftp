@@ -2241,3 +2241,63 @@ async fn an_upload_the_backend_holds_after_abor_is_answered_within_the_grace() {
     client.command("QUIT", "221 Bye!").await;
     assert_eq!(next(&mut seen).await, Seen::Cancelled);
 }
+
+/// Reads the control connection to its end, which the server closes once its control loop has ended.
+async fn closed_by_the_server(client: &mut Client) {
+    let mut rest = String::new();
+    let read = tokio::time::timeout(PATIENCE, client.replies.read_to_string(&mut rest)).await;
+    read.expect("the server did not close the control connection in time").unwrap();
+    assert_eq!(rest, "", "unexpected replies after the control connection closed");
+}
+
+/// Waits for the server to close a data connection it has unread bytes on: with an end of file, or with
+/// a reset, which Linux sends in place of the end of file for a socket closed with bytes unread.
+async fn closed_with_unread_bytes(mut data: TcpStream) {
+    let mut buffer = [0_u8; 16];
+    let read = tokio::time::timeout(PATIENCE, data.read(&mut buffer)).await;
+    let read = read.expect("the data connection was not closed in time");
+    assert!(matches!(read, Ok(0) | Err(_)), "the server sent {read:?} on the upload's data connection");
+}
+
+// RFC 959, section 4.1.1: "An unexpected close on the control connection will cause the server to take the
+// effective action of an abort (ABOR) and a logout (QUIT)." A transfer command still waiting for its data
+// connection when the client closes the control connection never starts: the data connection the client
+// opens afterwards is closed, and the backend never sees the upload sent on it. The passive port outlives
+// the control connection, so without this the upload would run with no one to answer it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_waiting_for_its_data_connection_ends_with_the_control_connection() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{WATCHED}-upload-after-control-closed.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    client.commands.shutdown().await.unwrap();
+    closed_by_the_server(&mut client).await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    // The server may have closed the data connection already.
+    let _ = data.write_all(b"orphaned").await;
+    closed_with_unread_bytes(data).await;
+    assert!(untouched(&name), "the backend saw an upload whose control connection was gone");
+}
+
+// The same for a transfer in progress: the end of the control connection aborts it, as ABOR would. The
+// backend's read fails, and the data connection is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_in_progress_is_aborted_by_the_end_of_the_control_connection() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{WATCHED}-upload-control-closed-during.txt");
+    let (mut seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"partial").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    client.commands.shutdown().await.unwrap();
+    closed_by_the_server(&mut client).await;
+    assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
+    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+}
