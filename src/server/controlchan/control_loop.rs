@@ -13,7 +13,7 @@ use crate::{
             auth::AuthMiddleware,
             codecs::FtpCodec,
             command::Command,
-            commands::{self, AuthParam},
+            commands::{self, AuthParam, passive_common::ClosePassiveListenerOnExit},
             error::ControlChanError,
             error::ControlChanErrorKind,
             ftps::{FtpsControlChanEnforcerMiddleware, FtpsDataChanEnforcerMiddleware},
@@ -237,6 +237,7 @@ where
     }
 
     let aborted_calls = session.aborted_calls.clone();
+    let passive_listener = session.passive_listener.clone();
     let shared_session: SharedSession<Storage, User> = Arc::new(Mutex::new(session));
 
     let event_chain = PrimaryEventHandler {
@@ -301,6 +302,7 @@ where
         // The control channel event loop
         slog::info!(logger, "Starting control loop");
         let _cancel_aborted_call = CancelAbortedCallOnExit(aborted_calls);
+        let _close_passive_listener = ClosePassiveListenerOnExit(passive_listener);
         // The commands read while a transfer is in progress that would be answered before the transfer,
         // out of the order the client sent them in, in the order they were read. They wait here until the
         // transfer's final reply is written, and are then handled one a round, as if read then; the end of

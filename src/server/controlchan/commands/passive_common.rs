@@ -13,14 +13,119 @@ use crate::{
     storage::{Metadata, StorageBackend},
 };
 use async_trait::async_trait;
-use std::{fmt::Debug, io, net::SocketAddr, ops::RangeInclusive, sync::Arc, time::Duration};
-use tokio::net::TcpSocket;
+use std::{
+    fmt::{self, Debug},
+    io,
+    net::SocketAddr,
+    ops::RangeInclusive,
+    sync::{Arc, MutexGuard, PoisonError},
+    task::{Poll, ready},
+    time::Duration,
+};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{
     mpsc::{Receiver, Sender, channel},
     oneshot,
 };
+use tokio::task::AbortHandle;
 
 const BIND_RETRIES: u8 = 10;
+
+/// The port a session's last `PASV` or `EPSV` listens on in the legacy listener mode, shared by the
+/// session, the task that waits for the client on it, and the control loop, which closes it as it ends.
+///
+/// A session holds at most one: the `PASV`, `EPSV` or `PORT` that sets up the next data connection closes
+/// it, as does the end of the session. Closing drops the listener at once, under the slot's lock, so that
+/// the port is closed before the client is told of the next one or reads the end of its control
+/// connection, and ends the task that waits on it. Without this, every port a session replaced stayed
+/// bound until its wait ran out, and a client sending `PASV` in a loop kept the whole range bound.
+#[derive(Clone, Default)]
+pub(crate) struct PassiveListener(Arc<std::sync::Mutex<Option<Listening>>>);
+
+struct Listening {
+    // The id of the data connection the listener was opened for.
+    data_conn: u64,
+    listener: TcpListener,
+    // The task waiting for the client on the listener, once spawned.
+    task: Option<AbortHandle>,
+}
+
+impl Debug for PassiveListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let data_conn = self.lock().as_ref().map(|listening| listening.data_conn);
+        f.debug_struct("PassiveListener").field("data_conn", &data_conn).finish()
+    }
+}
+
+impl PassiveListener {
+    fn lock(&self) -> MutexGuard<'_, Option<Listening>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the listener, if one is open, and ends the task waiting on it.
+    pub(crate) fn close(&self) {
+        let closed = self.lock().take();
+        Self::end(closed);
+    }
+
+    fn end(closed: Option<Listening>) {
+        if let Some(task) = closed.as_ref().and_then(|listening| listening.task.as_ref()) {
+            task.abort();
+        }
+        drop(closed);
+    }
+
+    /// Holds `listener`, opened for the data connection `data_conn`, in place of the one held before.
+    fn open(&self, data_conn: u64, listener: TcpListener) {
+        let replaced = self.lock().replace(Listening {
+            data_conn,
+            listener,
+            task: None,
+        });
+        Self::end(replaced);
+    }
+
+    /// Records `task` as the one waiting on the listener of `data_conn`, unless that listener has been
+    /// closed since, in which case the task finds it closed and ends by itself.
+    fn waited_on_by(&self, data_conn: u64, task: AbortHandle) {
+        if let Some(listening) = self.lock().as_mut().filter(|listening| listening.data_conn == data_conn) {
+            listening.task = Some(task);
+        }
+    }
+
+    /// Waits for the client to connect to the listener of `data_conn`, which is closed as it accepts the
+    /// connection: a passive port takes one. `None` once that listener is closed or replaced.
+    async fn accept(&self, data_conn: u64) -> Option<io::Result<TcpStream>> {
+        std::future::poll_fn(|cx| {
+            let mut held = self.lock();
+            let Some(listening) = held.as_ref().filter(|listening| listening.data_conn == data_conn) else {
+                return Poll::Ready(None);
+            };
+            let accepted = ready!(listening.listener.poll_accept(cx));
+            *held = None;
+            Poll::Ready(Some(accepted.map(|(socket, _)| socket)))
+        })
+        .await
+    }
+
+    /// Closes the listener of `data_conn` from the task waiting on it, unless it has been replaced.
+    fn close_own(&self, data_conn: u64) {
+        let mut held = self.lock();
+        if held.as_ref().is_some_and(|listening| listening.data_conn == data_conn) {
+            *held = None;
+        }
+    }
+}
+
+/// Closes the session's passive listener as the control loop ends, whichever way it ends: a listener whose
+/// reply was never written would otherwise wait for its client from then on.
+pub(crate) struct ClosePassiveListenerOnExit(pub(crate) PassiveListener);
+
+impl Drop for ClosePassiveListenerOnExit {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 #[async_trait]
 pub(crate) trait LegacyReplyProducer<Storage, User>: Send + Sync + Debug
@@ -68,7 +173,8 @@ pub(crate) fn try_port_range(local_addr: SocketAddr, passive_ports: RangeInclusi
 // a transfer command still waiting for the earlier one to be opened is answered with 425 (RFC 959,
 // section 5.4, lists it among the replies that may follow the 150), before the reply of the command
 // that replaced its data connection. A transfer in progress is left alone, so that it runs to its end
-// and ABOR still reaches it.
+// and ABOR still reaches it. The passive port of the replaced data connection is closed, so that a late
+// connection to it is refused.
 //
 // Returns the id of the new data connection, which a connection accepted for it is checked against.
 #[tracing_attributes::instrument]
@@ -81,6 +187,7 @@ where
     let (cmd_tx, cmd_rx): (Sender<QueuedCommand>, Receiver<QueuedCommand>) = channel(1);
 
     let mut session = session.lock().await;
+    session.passive_listener.close();
     let cancelled = session.cancel_queued_transfer();
     if cancelled {
         let reply = Reply::new(ReplyCode::CantOpenDataConnection, "Can't open data connection");
@@ -134,23 +241,31 @@ where
     let reply = cmd.build_reply(&args, port).await?;
     if reply.is_positive() {
         let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone()).await;
-        let told = args.session.lock().await.when_reply_written();
+        let (told, passive_listener) = {
+            let mut session = args.session.lock().await;
+            session.passive_listener.open(data_conn, listener);
+            (session.when_reply_written(), session.passive_listener.clone())
+        };
         // Open the data connection in a new task and process it.
         // We cannot await this since we first need to let the client know where to connect :-)
-        tokio::spawn(async move {
+        let waiting = passive_listener.clone();
+        let task = tokio::spawn(async move {
             // Timeout if the client doesn't connect to the socket in a while, to avoid leaving the socket hanging open permanently.
             // Either way the listener is closed, so a transfer command waiting for it gets its 425.
             let accepted = tokio::select! {
-                accepted = listener.accept() => Some(accepted),
+                accepted = waiting.accept(data_conn) => accepted,
                 () = wait_from_reply(told, accept_timeout) => None,
             };
             match accepted {
-                Some(Ok((socket, _socket_addr))) => datachan::spawn_processing(args.logger, args.session, socket, Some(data_conn)).await,
+                Some(Ok(socket)) => datachan::spawn_processing(args.logger, args.session, socket, Some(data_conn)).await,
                 Some(Err(e)) => {
                     slog::error!(args.logger, "Error waiting for data connection: {}", e);
                     datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
                 }
+                // The wait ran out, or the listener was closed for the data connection that replaced this
+                // one, which giving up leaves alone.
                 None => {
+                    waiting.close_own(data_conn);
                     let gave_up = datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
                     if gave_up {
                         slog::warn!(args.logger, "Client did not connect to data port in time");
@@ -158,6 +273,7 @@ where
                 }
             }
         });
+        passive_listener.waited_on_by(data_conn, task.abort_handle());
     }
 
     Ok(reply)

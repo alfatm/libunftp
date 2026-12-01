@@ -4,6 +4,7 @@
 use super::{chancomms::ControlChanMsg, tls::FtpsConfig};
 use crate::metrics;
 use crate::server::chancomms::{self, DataChanCmd, QueuedCommand, TransferHandle};
+use crate::server::controlchan::commands::passive_common::PassiveListener;
 use crate::server::controlchan::{Reply, ReplyCode};
 use crate::server::datachan::{AbortedBackendCalls, DataTimeouts};
 use crate::server::failed_logins::FailedLoginsCache;
@@ -114,6 +115,9 @@ where
     // The storage backend call a download or a listing that ABOR aborted left running. The next transfer
     // waits for it, up to a grace, before calling the backend, and the control loop cancels it as it ends.
     pub(crate) aborted_calls: AbortedBackendCalls,
+    // The passive port the last PASV or EPSV opened in the legacy listener mode, closed when the next data
+    // connection is set up and as the control loop ends.
+    pub(crate) passive_listener: PassiveListener,
     // This may not be needed here...
     pub control_msg_tx: Option<Sender<ControlChanMsg>>,
     // The socket address of the client on the control channel
@@ -172,6 +176,7 @@ where
             loop_msgs: Vec::new(),
             reply_written: Vec::new(),
             aborted_calls: AbortedBackendCalls::default(),
+            passive_listener: PassiveListener::default(),
             control_msg_tx: None,
             source,
             control_connection: None,

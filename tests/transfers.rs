@@ -1474,8 +1474,9 @@ async fn a_transfer_whose_data_connection_a_pasv_replaced_gets_425() {
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
-// A connection the client opens to a passive port after a later PASV replaced it is closed: it does not take
-// the place of the data connection set up last, which carries the next transfer.
+// A passive port a later PASV replaced is closed before the client is told of the new one, so a connection
+// the client opens to it late is refused: it does not take the place of the data connection set up last,
+// which carries the next transfer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_connection_to_a_replaced_passive_port_is_closed() {
     initialize();
@@ -1483,8 +1484,8 @@ async fn a_late_connection_to_a_replaced_passive_port_is_closed() {
 
     let replaced = client.pasv().await;
     let addr = client.pasv().await;
-    let late = tcp_pasv_connect(replaced).await.unwrap();
-    assert_eq!(read_to_end(late).await, "", "the late connection is closed");
+    let late = TcpStream::connect(replaced).await.map(|_| ()).map_err(|err| err.kind());
+    assert_eq!(late, Err(std::io::ErrorKind::ConnectionRefused), "the replaced port is closed");
 
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);

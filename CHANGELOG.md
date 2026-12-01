@@ -110,6 +110,11 @@
   port is written. A `PASV` or `EPSV` read as a transfer's data connection opened is answered after the transfer,
   and its wait ran from the command: during a transfer longer than the wait, the port closed before the client
   learned of it, and the client's next transfer got `425`.
+- libunftp: In the legacy listener mode, a session holds at most one passive port. The `PASV`, `EPSV` or `PORT`
+  that sets up the next data connection closes the port the last `PASV` or `EPSV` opened before it is answered,
+  and the end of the session closes it too, so a late connection to a replaced port is refused. Each replaced port
+  stayed bound until its wait ran out, so one client sending `PASV` in a loop could keep the whole passive range
+  bound, and every other session got `425`.
 - libunftp: In the pooled listener mode, a passive port range of a single port works, and the last port of a range
   is handed out too. A single port divided by zero, which panicked the listener, and the search for a free port
   never reached the range's last port.
