@@ -221,11 +221,17 @@ enum CutShort<T> {
 /// after it, rather than reaching EOF, so that a backend can tell an unfinished upload from a finished one:
 /// with [`std::io::ErrorKind::ConnectionAborted`] after ABOR, with [`std::io::ErrorKind::TimedOut`] after
 /// a stall. `cut` tells if a read failed that way, and why. Each read that returns bytes tells `stall`.
+///
+/// Once a read has returned EOF the upload is whole, so ABOR or a stall after it cuts nothing short: every
+/// later read returns EOF again, as a backend that polls the reader once more (a framing layer, a
+/// `read_to_end` after a `read_exact`) expects, and the server answers the upload by what `put` returns.
 struct AbortableReader<R> {
     reader: CutShort<R>,
     cut_rx: Option<oneshot::Receiver<Cut>>,
     cut: Arc<OnceLock<Cut>>,
     stall: StallWatch,
+    /// Whether a read has returned EOF.
+    eof: bool,
 }
 
 impl<R> AbortableReader<R> {
@@ -235,6 +241,7 @@ impl<R> AbortableReader<R> {
             cut_rx: Some(cut_rx),
             cut,
             stall,
+            eof: false,
         }
     }
 }
@@ -242,6 +249,9 @@ impl<R> AbortableReader<R> {
 impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        if this.eof {
+            return Poll::Ready(Ok(()));
+        }
         if let Some(cut_rx) = this.cut_rx.as_mut() {
             let cut = Pin::new(cut_rx).poll(cx);
             if let Poll::Ready(received) = cut {
@@ -255,9 +265,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
         match &mut this.reader {
             CutShort::Open(reader) => {
                 let before = buf.filled().len();
+                let room = buf.remaining() > 0;
                 let polled = Pin::new(reader).poll_read(cx, buf);
                 if buf.filled().len() > before {
                     this.stall.moved();
+                } else if room && matches!(polled, Poll::Ready(Ok(()))) {
+                    this.eof = true;
                 }
                 polled
             }
@@ -1652,6 +1665,52 @@ mod tests {
         let put_result = tokio::time::timeout(PATIENCE, until_complete_or_cut(put, cut_tx, &mut abort, &stall)).await;
         assert_eq!(put_result.expect("the stalled upload was not cut short"), Err(std::io::ErrorKind::TimedOut));
         assert_eq!(cut.get(), Some(&Cut::Stalled));
+    }
+
+    // An upload whose reader has returned EOF is whole: ABOR that arrives before the backend reads once more
+    // (a framing layer, `read_to_end` after `read_exact`) finds EOF again, not ConnectionAborted, and does
+    // not mark the upload cut short, so it is answered by what `put` returns rather than with 426.
+    #[tokio::test(flavor = "current_thread")]
+    async fn abor_after_the_upload_reached_eof_cuts_nothing_short() {
+        let (connection, mut client) = tokio::io::duplex(8);
+        let (cut_tx, cut_rx) = oneshot::channel();
+        let cut = Arc::new(OnceLock::new());
+        let mut input = AbortableReader::new(connection, cut_rx, Arc::clone(&cut), StallWatch::new(PATIENCE));
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"file").await.unwrap();
+        drop(client);
+
+        let mut buffer = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut input, &mut buffer).await;
+        assert_eq!(read.map_err(|err| err.kind()), Ok(4));
+        cut_tx.send(Cut::Abor).unwrap();
+        let read = tokio::io::AsyncReadExt::read(&mut input, &mut [0; 8]).await;
+        assert_eq!(read.map_err(|err| err.kind()), Ok(0));
+        assert_eq!(cut.get(), None);
+    }
+
+    // A read into a buffer with no room returns nothing without being EOF: the connection answers it at once
+    // whether or not data is still to come. A backend that polls so before the data has arrived reads the
+    // whole upload afterwards, rather than a truncated one stored and answered 226.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_read_with_no_room_before_the_data_arrives_is_not_eof() {
+        let (connection, mut client) = tokio::io::duplex(8);
+        let (_cut_tx, cut_rx) = oneshot::channel();
+        let cut = Arc::new(OnceLock::new());
+        let mut input = AbortableReader::new(connection, cut_rx, Arc::clone(&cut), StallWatch::new(PATIENCE));
+        let polled = std::future::poll_fn(|cx| {
+            let mut no_room = tokio::io::ReadBuf::new(&mut []);
+            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut input), cx, &mut no_room)
+        })
+        .await;
+        assert_eq!(polled.map_err(|err| err.kind()), Ok(()));
+
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"file").await.unwrap();
+        drop(client);
+        let mut buffer = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut input, &mut buffer).await;
+        assert_eq!(read.map_err(|err| err.kind()), Ok(4));
+        assert_eq!(buffer, b"file");
+        assert_eq!(cut.get(), None);
     }
 
     // A stall timeout beyond what the clock counts, such as Duration::MAX, never stalls, rather than

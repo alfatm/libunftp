@@ -135,4 +135,21 @@ mod tests {
         assert_eq!(forged.reply_text(), Some("Olga\u{fffd}\u{fffd}226 Done"));
         assert_eq!(Error::from(ErrorKind::LocalError).reply_text(), None);
     }
+
+    // A backend whose reader must fail with an I/O error refuses by carrying its storage error inside it;
+    // the conversion takes that error out, kind and text, rather than mapping the I/O error's own kind.
+    #[test]
+    fn a_storage_error_carried_in_an_io_error_keeps_its_kind_and_text() {
+        let carried = std::io::Error::other(Error::from(ErrorKind::TransientFileNotAvailable).with_reply_text("locked by Ayşe"));
+        let refused = Error::from(carried);
+        assert_eq!(refused.kind(), ErrorKind::TransientFileNotAvailable);
+        assert_eq!(refused.reply_text(), Some("locked by Ayşe"));
+
+        let typed = std::io::Error::new(std::io::ErrorKind::NotFound, Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(Error::from(typed).kind(), ErrorKind::PermissionDenied);
+
+        let worded = Error::from(std::io::Error::other("the backend is down"));
+        assert_eq!(worded.kind(), ErrorKind::LocalError);
+        assert_eq!(worded.reply_text(), None);
+    }
 }

@@ -15,9 +15,11 @@ use std::fmt::Debug;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Once};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use unftp_core::auth::DefaultUser;
@@ -31,11 +33,19 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// `list` refuses directories whose name starts with this as too large to list.
 const HUGE: &str = "huge";
 
+/// The text the backend sets on its refusal of a [`HUGE`] directory.
+const TOO_LARGE: &str = "too many entries to list";
+
 /// `metadata`, `get` and `get_into` refuse files whose name starts with this as held by another client.
 const LOCKED: &str = "locked";
 
 /// The text the backend sets on its refusal of a [`LOCKED`] file.
 const HOLDER: &str = "locked by Olga";
+
+/// `get` serves files whose name starts with this through a reader that sends [`CONTENT`], then fails
+/// with the refusal of a [`LOCKED`] file carried inside its I/O error, as when another client takes the
+/// file during the download.
+const SEIZED: &str = "seized";
 
 /// The one entry every listing the backend does not refuse holds.
 const ENTRY: &str = "entry.txt";
@@ -84,6 +94,15 @@ fn locked() -> Error {
     Error::from(ErrorKind::TransientFileNotAvailable).with_reply_text(HOLDER)
 }
 
+/// A reader that fails every read with the refusal of a [`LOCKED`] file, carried inside the I/O error.
+struct LockedReader;
+
+impl AsyncRead for LockedReader {
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(std::io::Error::other(locked())))
+    }
+}
+
 #[derive(Debug)]
 struct RefusingStorage;
 
@@ -104,7 +123,7 @@ impl StorageBackend<DefaultUser> for RefusingStorage {
 
     async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P) -> Result<Vec<Fileinfo<PathBuf, Self::Metadata>>> {
         if named(path.as_ref(), HUGE) {
-            return Err(Error::from(ErrorKind::ExceededStorageAllocationError));
+            return Err(Error::from(ErrorKind::ExceededStorageAllocationError).with_reply_text(TOO_LARGE));
         }
         Ok(vec![Fileinfo {
             path: path.as_ref().join(ENTRY),
@@ -116,7 +135,11 @@ impl StorageBackend<DefaultUser> for RefusingStorage {
         if named(path.as_ref(), LOCKED) {
             return Err(locked());
         }
-        Ok(Box::new(Cursor::new(CONTENT.as_bytes().to_vec())))
+        let content = Cursor::new(CONTENT.as_bytes().to_vec());
+        if named(path.as_ref(), SEIZED) {
+            return Ok(Box::new(content.chain(LockedReader)));
+        }
+        Ok(Box::new(content))
     }
 
     async fn put<P: AsRef<Path> + Send + Debug, R: AsyncRead + Send + Sync + Unpin + 'static>(
@@ -239,7 +262,7 @@ impl Client {
 }
 
 // The default `StorageBackend::nlst` builds on `list`; a refusal of `list` must reach the client with its
-// own code, as it does for LIST, and not as the `550` lftp reads as an empty directory.
+// own code and text, as it does for LIST, and not as the `550` lftp reads as an empty directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nlst_of_a_directory_the_backend_refuses_answers_its_552() {
     let mut client = Client::login().await;
@@ -250,7 +273,21 @@ async fn nlst_of_a_directory_the_backend_refuses_answers_its_552() {
 
     let (listed, reply) = client.transfer(&format!("NLST {HUGE}")).await;
     assert_eq!(listed, "");
-    assert_eq!(reply, "552 Exceeded storage allocation");
+    assert_eq!(reply, format!("552 {TOO_LARGE}"));
+}
+
+// LIST hands the backend's refusal of `list` to the client as it is, code and text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_of_a_directory_the_backend_refuses_answers_its_552() {
+    let mut client = Client::login().await;
+
+    let (listed, reply) = client.transfer("LIST dir").await;
+    assert!(listed.ends_with(&format!(" {ENTRY}\r\n")), "unexpected listing {listed:?}");
+    assert_eq!(reply, "226 Listed the directory");
+
+    let (listed, reply) = client.transfer(&format!("LIST {HUGE}")).await;
+    assert_eq!(listed, "");
+    assert_eq!(reply, format!("552 {TOO_LARGE}"));
 }
 
 // A file another client holds is a transient refusal (`450`), and the backend's text names the holder.
@@ -267,6 +304,17 @@ async fn retr_of_a_file_the_backend_refuses_answers_its_code_and_text() {
     assert_eq!(reply, format!("450 {HOLDER}"));
 }
 
+// A backend's reader can refuse only through an I/O error, so it carries its refusal inside one; the
+// client is answered with that refusal's code and text, as when `get` refuses, not with `451 Local error`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retr_whose_reader_the_backend_refuses_answers_its_code_and_text() {
+    let mut client = Client::login().await;
+
+    let (received, reply) = client.transfer(&format!("RETR {SEIZED}.txt")).await;
+    assert_eq!(received, CONTENT);
+    assert_eq!(reply, format!("450 {HOLDER}"));
+}
+
 // MLST answers on the control channel; its refusal carries the backend's kind and text as RETR's does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mlst_of_a_file_the_backend_refuses_answers_its_code_and_text() {
@@ -280,8 +328,8 @@ async fn mlst_of_a_file_the_backend_refuses_answers_its_code_and_text() {
     client.command(&format!("MLST {LOCKED}.txt"), &format!("450 {HOLDER}")).await;
 }
 
-// STAT with a path lists over the control channel; the backend's refusal of that listing keeps its kind,
-// rather than turning into a `451` local error.
+// STAT with a path lists over the control channel; the backend's refusal of that listing keeps its kind
+// and text, rather than turning into a `451` local error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stat_of_a_directory_the_backend_refuses_answers_its_552() {
     let mut client = Client::login().await;
@@ -290,5 +338,5 @@ async fn stat_of_a_directory_the_backend_refuses_answers_its_552() {
     let listed = client.reply().await;
     assert!(listed.starts_with("200 ") && listed.ends_with(ENTRY), "unexpected reply {listed:?}");
 
-    client.command(&format!("STAT {HUGE}"), "552 Exceeded storage allocation").await;
+    client.command(&format!("STAT {HUGE}"), &format!("552 {TOO_LARGE}")).await;
 }

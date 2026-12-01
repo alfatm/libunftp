@@ -2,6 +2,14 @@
 
 ### Unreleased
 
+- unftp-core: `From<std::io::Error> for Error` takes out a storage error carried inside the I/O error
+  (`std::io::Error::other(error)`), with its kind and reply text, instead of mapping the I/O error's kind. A
+  backend whose `get` reader refused mid-download with such an error was answered `451 Local error` on `RETR`
+  while `NLST` gave its own reply; the same refusal now reads the same on every command. A backend that relied
+  on the old mapping of such an error gets the carried error's reply instead.
+- libunftp: Keep an upload finished once its reader has returned EOF. A backend that read again after EOF, as a
+  framing layer or a `read_to_end` after a `read_exact` does, got `ConnectionAborted` when `ABOR` or a data stall
+  came in between, and the whole upload was answered `426` as if cut short. Such a read now returns EOF again.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's
