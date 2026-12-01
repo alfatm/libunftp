@@ -15,8 +15,9 @@
 - libunftp: End a session's transfer whenever its control connection ends, not only on `QUIT`: on the client's
   close, the idle timeout, a closing error, a failed handler or the server's shutdown, a transfer command still
   waiting for its data connection is cancelled and a transfer in progress is aborted, as RFC 959 has an unexpected
-  close do. A data connection the client opened afterwards to a passive port still ran the upload with no one to
-  answer it.
+  close do; the backend call of a download or a listing so aborted is cancelled at once, an upload's after the
+  grace `ABOR` gives it. A data connection the client opened afterwards to a passive port still ran the upload with
+  no one to answer it.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's

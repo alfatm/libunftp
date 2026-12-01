@@ -2325,6 +2325,33 @@ async fn a_transfer_in_progress_is_aborted_by_the_end_of_the_control_connection(
     assert_eq!(read_to_end(data).await, "", "the data connection is closed");
 }
 
+// A download the end of the control connection aborts has its backend call cancelled at once, though the
+// data channel keeps the call only once the abort reaches it, after the control loop has ended. The
+// session outlives the loop here: a passive port the client asked for and never opened holds it for the
+// port's whole wait, longer than the test waits, and the call must not live as long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_aborted_by_the_end_of_the_control_connection_is_cancelled_at_once() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-control-closed-during.txt");
+    let (mut seen, _release) = probe(&name);
+
+    client.pasv().await;
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+    client.commands.shutdown().await.unwrap();
+    closed_by_the_server(&mut client).await;
+    let mut report = next(&mut seen).await;
+    // Closing the data connection may wake the held download before it is cancelled.
+    if report == Seen::PolledWhileHeld {
+        report = next(&mut seen).await;
+    }
+    assert_eq!(report, Seen::Cancelled);
+}
+
 // A client may pipeline its next transfer and QUIT during a transfer: PASV, RETR and QUIT are all held
 // until the download ends, then handled one after the other. The RETR is queued before the client can open
 // the data connection the PASV's reply names, and the QUIT, handled right behind it, waits for that

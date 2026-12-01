@@ -469,25 +469,47 @@ impl Drop for AbortedBackendCall {
 /// Where a session keeps the backend call its last download or listing that ABOR or a stall cut short
 /// left running, shared by the session's data connections and its control loop.
 #[derive(Clone, Default)]
-pub(crate) struct AbortedBackendCalls(Arc<std::sync::Mutex<Option<AbortedBackendCall>>>);
+pub(crate) struct AbortedBackendCalls(Arc<std::sync::Mutex<KeptCall>>);
+
+#[derive(Default)]
+struct KeptCall {
+    call: Option<AbortedBackendCall>,
+    /// Set as the control loop ends: no transfer is left to settle a call, so none is kept from then on.
+    closed: bool,
+}
 
 impl fmt::Debug for AbortedBackendCalls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let running = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
-        f.debug_struct("AbortedBackendCalls").field("running", &running).finish()
+        let kept = self.lock();
+        f.debug_struct("AbortedBackendCalls")
+            .field("running", &kept.call.is_some())
+            .field("closed", &kept.closed)
+            .finish()
     }
 }
 
 impl AbortedBackendCalls {
+    fn lock(&self) -> std::sync::MutexGuard<'_, KeptCall> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Keeps `call` until the next transfer settles it. A call kept before is cancelled, though there is
-    /// none: every transfer settles the last one before it calls the backend.
+    /// none: every transfer settles the last one before it calls the backend. Once the control loop has
+    /// ended, `call` is cancelled at once instead: the transfer the loop's end aborts keeps its call only
+    /// after the loop is gone.
     fn keep(&self, call: AbortedBackendCall) {
-        let replaced = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(call);
-        drop(replaced);
+        let dropped = {
+            let mut kept = self.lock();
+            match kept.closed {
+                true => Some(call),
+                false => kept.call.replace(call),
+            }
+        };
+        drop(dropped);
     }
 
     fn take(&self) -> Option<AbortedBackendCall> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        self.lock().call.take()
     }
 
     /// Waits for the kept call to end until its grace runs out, then cancels it, and returns once the
@@ -519,20 +541,25 @@ impl AbortedBackendCalls {
         Settled::Done
     }
 
-    /// Cancels the kept call, if any.
-    pub(crate) fn cancel(&self) {
-        let call = self.take();
+    /// Cancels the kept call, if any, and every call kept from now on, as the control loop ends.
+    pub(crate) fn close(&self) {
+        let call = {
+            let mut kept = self.lock();
+            kept.closed = true;
+            kept.call.take()
+        };
         drop(call);
     }
 }
 
 /// Cancels the backend call an aborted transfer left running as the control loop ends, whichever way
-/// it ends: with the session gone, no transfer settles it.
+/// it ends, and any call kept afterwards, such as that of the transfer the loop's end aborts: with the
+/// session gone, no transfer settles it.
 pub(crate) struct CancelAbortedCallOnExit(pub(crate) AbortedBackendCalls);
 
 impl Drop for CancelAbortedCallOnExit {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.0.close();
     }
 }
 
