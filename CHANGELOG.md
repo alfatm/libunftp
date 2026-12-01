@@ -2,6 +2,10 @@
 
 ### Unreleased
 
+- libunftp: Hold an `ABOR` sent behind the first one of a transfer until the transfer ends, like any other command,
+  and answer it then as an `ABOR` with no transfer in progress. Each used to be counted for a `226` kept until the
+  transfer's end, so a client streaming `ABOR` while the backend finished an upload grew the session's memory
+  without bound; now the cap on held commands stops reading the control connection.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's

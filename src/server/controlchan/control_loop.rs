@@ -336,7 +336,7 @@ where
                 let mut session = shared_session.lock().await;
                 let release = held
                     .front()
-                    .is_some_and(|first| !session.transfer_in_progress() || answered_during_a_transfer(first));
+                    .is_some_and(|first| !session.transfer_in_progress() || answered_during_a_transfer(&session, first));
                 if release {
                     released = held.pop_front();
                     queued_at_read = released.as_ref().and_then(|incoming| admit(&mut session, incoming));
@@ -362,7 +362,7 @@ where
                                 let mut session = shared_session.lock().await;
                                 // Held when commands read before it are, too, so that it keeps its place.
                                 let hold = match session.transfer_in_progress() {
-                                    true => !answered_during_a_transfer(&incoming),
+                                    true => !answered_during_a_transfer(&session, &incoming),
                                     false => !held.is_empty(),
                                 };
                                 if hold {
@@ -568,8 +568,23 @@ where
 /// connection is to stay open for the transfer's reply (RFC 959, section 4.1.1). ABOR and STAT are
 /// answered at once behind held commands too, ahead of them: the ABOR's 226 follows the 426 of the
 /// transfer it aborts, and the replies to the commands held before it come after that.
-fn answered_during_a_transfer(incoming: &Result<Event, ControlChanError>) -> bool {
-    matches!(incoming, Ok(Event::Command(Command::Abor | Command::Stat { path: None })))
+///
+/// Only the first ABOR of a transfer goes ahead. One behind it waits for the transfer's end like any other
+/// command and is then answered as an ABOR with no transfer in progress, still with one 226 of its own in
+/// the order it was sent. Counted for the transfer instead, each would cost the session a reply kept until
+/// the transfer ends, and a client that streams ABOR while the backend finishes an upload would grow that
+/// without bound; held, they fill `HELD_COMMANDS` and the control connection is read no further.
+fn answered_during_a_transfer<Storage, User>(session: &Session<Storage, User>, incoming: &Result<Event, ControlChanError>) -> bool
+where
+    User: UserDetail + 'static,
+    Storage: StorageBackend<User> + 'static,
+    Storage::Metadata: Metadata,
+{
+    match incoming {
+        Ok(Event::Command(Command::Abor)) => session.transfer.as_ref().is_none_or(|transfer| transfer.aborts() == 0),
+        Ok(Event::Command(Command::Stat { path: None })) => true,
+        _ => false,
+    }
 }
 
 /// The most commands read during a transfer that wait for its end. Once that many wait, the control

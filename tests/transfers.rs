@@ -2145,3 +2145,57 @@ async fn a_slow_download_that_keeps_moving_is_not_cut_short() {
     assert_eq!(read_to_end(data).await, "", "the download is longer than it should be");
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
+
+/// Reads the rest of a multi-line STAT reply whose first line is `first`.
+async fn rest_of_status(client: &mut Client, first: String) {
+    assert!(first.starts_with("211-"), "unexpected reply to STAT {first:?}");
+    let mut line = client.reply().await;
+    while !line.starts_with("211 ") {
+        line = client.reply().await;
+    }
+}
+
+// A client that streams ABOR while the backend commits an upload costs the session no more than the held
+// commands: the first ABOR is counted for the transfer, and each one behind it waits for the transfer's
+// end like any other command, so the control connection is read no further once sixteen wait. Every ABOR
+// still gets one 226, in order: the first right after the upload's reply, the others as ABORs with no
+// transfer. The STAT behind the first sixteen is answered at once and shows the server has read them;
+// the STAT behind the cap is read only after the upload, so its reply follows the held ABORs' 226s.
+#[tokio::test(flavor = "multi_thread")]
+async fn abors_streamed_during_an_upload_wait_behind_the_first() {
+    const FLOOD: usize = 4096;
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-upload-abor-flood.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+
+    client.send("ABOR").await;
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld, "the first ABOR did not reach the upload");
+    let held = ["ABOR"; 15].join("\r\n");
+    client.send(&format!("{held}\r\nSTAT")).await;
+    let status = client.reply().await;
+    rest_of_status(&mut client, status).await;
+    let flood = ["ABOR"; FLOOD].join("\r\n");
+    client.send(&format!("ABOR\r\nSTAT\r\n{flood}\r\nNOOP")).await;
+    release.send(()).unwrap();
+
+    assert_eq!(client.reply().await, "226 File successfully written");
+    assert_eq!(client.reply().await, "226 Closed data channel", "reply to the first ABOR");
+    for held in 0..16 {
+        assert_eq!(client.reply().await, "226 Data channel already closed", "reply to held ABOR {held}");
+    }
+    let status = client.reply().await;
+    rest_of_status(&mut client, status).await;
+    for abor in 0..FLOOD {
+        assert_eq!(client.reply().await, "226 Data channel already closed", "reply to ABOR {abor} behind the cap");
+    }
+    assert_eq!(client.reply().await, "200 Successfully did nothing");
+}
