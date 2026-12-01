@@ -230,6 +230,60 @@ enum CutShort<T> {
     Closed(Cut),
 }
 
+/// How an upload has ended so far, as its [`AbortableReader`] and the transfer share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// Neither EOF nor a cut yet.
+    Open,
+    /// A read returned EOF: the upload is whole.
+    Eof,
+    /// ABOR or a stall cut the transfer short before a read returned EOF.
+    Cut(Cut),
+}
+
+/// Settles which comes first for an upload: a read returning EOF, or ABOR or a stall cutting the transfer
+/// short. The first one recorded holds, so that the server's answer and what the backend read agree, even
+/// when both come at the same moment: a backend that got EOF has its upload answered by what `put`
+/// returns, and one cut short first gets the cut's error from the read that would have been EOF.
+#[derive(Debug)]
+struct UploadEnd(std::sync::Mutex<Ended>);
+
+impl UploadEnd {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ended> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The cut, if the upload was cut short.
+    fn cut_short(&self) -> Option<Cut> {
+        match *self.lock() {
+            Ended::Cut(cut) => Some(cut),
+            Ended::Open | Ended::Eof => None,
+        }
+    }
+
+    /// Records that a read reached EOF, unless the upload was cut short first; returns that cut then.
+    fn reach_eof(&self) -> Option<Cut> {
+        let mut ended = self.lock();
+        if *ended == Ended::Open {
+            *ended = Ended::Eof;
+        }
+        match *ended {
+            Ended::Cut(cut) => Some(cut),
+            Ended::Open | Ended::Eof => None,
+        }
+    }
+
+    /// Records that the upload is cut short for `cut`, unless a read has returned EOF first; tells if it
+    /// was cut short.
+    fn cut(&self, cut: Cut) -> bool {
+        let mut ended = self.lock();
+        if *ended == Ended::Open {
+            *ended = Ended::Cut(cut);
+        }
+        *ended != Ended::Eof
+    }
+}
+
 /// The reader a storage backend consumes for STOR and APPE.
 ///
 /// Once the transfer is cut short, the next read closes the data connection and fails, as does every read
@@ -238,28 +292,56 @@ enum CutShort<T> {
 /// a stall. `cut` tells if a read failed that way, and why. Each read that returns bytes tells `stall`, and
 /// so does the read that reaches EOF, which ends the stall watch.
 ///
-/// Once a read has returned EOF the upload is whole, so ABOR or a stall after it cuts nothing short: every
-/// later read returns EOF again, as a backend that polls the reader once more (a framing layer, a
-/// `read_to_end` after a `read_exact`) expects, and the server answers the upload by what `put` returns.
+/// Once a read has returned EOF the upload is whole, so ABOR or a stall after it cuts nothing short, and
+/// no longer wakes the backend: every later read returns EOF again, as a backend that polls the reader
+/// once more (a framing layer, a `read_to_end` after a `read_exact`) expects, and the server answers the
+/// upload by what `put` returns. [`UploadEnd`] settles which came first.
 struct AbortableReader<R> {
     reader: CutShort<R>,
-    cut_rx: Option<oneshot::Receiver<Cut>>,
+    /// Completes as the upload is cut short, so that a read waiting on the data connection wakes for it.
+    /// Dropped once a read has returned EOF.
+    woken: Option<oneshot::Receiver<()>>,
+    end: Arc<UploadEnd>,
     cut: Arc<OnceLock<Cut>>,
     stall: StallWatch,
     /// Whether a read has returned EOF.
     eof: bool,
 }
 
-impl<R> AbortableReader<R> {
-    fn new(reader: R, cut_rx: oneshot::Receiver<Cut>, cut: Arc<OnceLock<Cut>>, stall: StallWatch) -> AbortableReader<R> {
-        Self {
-            reader: CutShort::Open(reader),
-            cut_rx: Some(cut_rx),
-            cut,
-            stall,
-            eof: false,
+/// Cuts an upload short through its [`AbortableReader`], unless a read has returned EOF first.
+struct ReaderCutter {
+    end: Arc<UploadEnd>,
+    wake: oneshot::Sender<()>,
+}
+
+impl ReaderCutter {
+    /// Cuts the upload short for `cut`, so that the reader's next read closes the data connection and
+    /// fails, and wakes a read waiting on the connection. Returns `false`, cutting nothing, if a read has
+    /// returned EOF: the upload is whole.
+    fn cut(self, cut: Cut) -> bool {
+        let cut_short = self.end.cut(cut);
+        if cut_short {
+            // The reader is gone only once `put` has returned, and with it every read to wake.
+            let _ = self.wake.send(());
         }
+        cut_short
     }
+}
+
+/// The reader a storage backend consumes for an upload from `reader`, and what cuts it short. `cut` tells
+/// if a read failed for the cut.
+fn abortable_reader<R>(reader: R, cut: Arc<OnceLock<Cut>>, stall: StallWatch) -> (AbortableReader<R>, ReaderCutter) {
+    let end = Arc::new(UploadEnd(std::sync::Mutex::new(Ended::Open)));
+    let (wake, woken) = oneshot::channel();
+    let reader = AbortableReader {
+        reader: CutShort::Open(reader),
+        woken: Some(woken),
+        end: Arc::clone(&end),
+        cut,
+        stall,
+        eof: false,
+    };
+    (reader, ReaderCutter { end, wake })
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
@@ -268,32 +350,47 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
         if this.eof {
             return Poll::Ready(Ok(()));
         }
-        if let Some(cut_rx) = this.cut_rx.as_mut() {
-            let cut = Pin::new(cut_rx).poll(cx);
-            if let Poll::Ready(received) = cut {
-                this.cut_rx = None;
-                if let Ok(cut) = received {
-                    // Dropping the reader closes the data connection.
-                    this.reader = CutShort::Closed(cut);
-                }
-            }
+        // Polled only to be woken by a cut: `end` tells whether one came.
+        let woken = this.woken.as_mut().map(|woken| Pin::new(woken).poll(cx).is_ready());
+        if woken == Some(true) {
+            this.woken = None;
         }
-        match &mut this.reader {
-            CutShort::Open(reader) => {
-                let before = buf.filled().len();
-                let room = buf.remaining() > 0;
-                let polled = Pin::new(reader).poll_read(cx, buf);
-                if buf.filled().len() > before {
-                    this.stall.moved();
-                } else if room && matches!(polled, Poll::Ready(Ok(()))) {
-                    this.eof = true;
-                    this.stall.ended();
-                }
-                polled
-            }
+        let cut_short = this.end.cut_short();
+        if let (Some(cut), CutShort::Open(_)) = (cut_short, &this.reader) {
+            // Dropping the reader closes the data connection.
+            this.reader = CutShort::Closed(cut);
+        }
+        let reader = match &mut this.reader {
+            CutShort::Open(reader) => reader,
             CutShort::Closed(cut) => {
                 // Only the first read failing so sets it; every later one fails for the same cut.
                 let _ = this.cut.set(*cut);
+                return Poll::Ready(Err(cut.io_error()));
+            }
+        };
+        let before = buf.filled().len();
+        let room = buf.remaining() > 0;
+        let polled = Pin::new(reader).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.stall.moved();
+            return polled;
+        }
+        if !room || !matches!(polled, Poll::Ready(Ok(()))) {
+            return polled;
+        }
+        // EOF, unless the upload was cut short since the check above: it is then not whole.
+        let cut_first = this.end.reach_eof();
+        match cut_first {
+            None => {
+                this.eof = true;
+                // A cut that comes now cuts nothing, and has no read to wake.
+                this.woken = None;
+                this.stall.ended();
+                polled
+            }
+            Some(cut) => {
+                this.reader = CutShort::Closed(cut);
+                let _ = this.cut.set(cut);
                 Poll::Ready(Err(cut.io_error()))
             }
         }
@@ -301,16 +398,25 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
 }
 
 /// Runs `put`, an upload reading from an [`AbortableReader`], in a task of its own, and returns its output.
-/// If ABOR arrives or the data connection stalls first, tells the reader why through `cut_tx` and still
-/// waits for the backend to return, as it may have read the whole upload and be committing it, but only
-/// for [`ABORTED_CALL_GRACE`]: a backend that holds on past it, such as one waiting on a remote store,
-/// would hold the transfer, and with it the session, forever. The call is then cancelled, and the upload
-/// is answered for the cut only once the backend has dropped it: the client is told the upload failed, so
-/// it must not land afterwards, after the client has, say, deleted the file. A call that returns as it is
-/// cancelled keeps its output.
+///
+/// If ABOR arrives or the data connection stalls first, cuts the upload short through `cutter`, unless a
+/// read has returned EOF by then. Such an upload is whole and `put` is storing it, so it is never
+/// cancelled: it is waited for however long it takes, and the upload is answered by what it returns, the
+/// ABOR after it as one with no transfer left to abort (RFC 959, section 4.1.3). No stall comes after EOF.
+/// Cancelled, a backend that stores in a task of its own would store the file after the client was told
+/// the upload failed, and one that stores inside `put` would be stopped halfway through. This holds once
+/// the control loop has ended too: its end aborts the transfer as ABOR does, and `put` ends in this task
+/// with no one to answer, one call for the session's one transfer.
+///
+/// An upload cut short before its end is still waited for, as the backend may end on the failed read,
+/// but only for [`ABORTED_CALL_GRACE`]: a backend that holds on past it, such as one waiting on a remote
+/// store, would hold the transfer, and with it the session, forever. The call is then cancelled, and the
+/// upload is answered for the cut only once the backend has dropped it: the client is told the upload
+/// failed, so it must not land afterwards, after the client has, say, deleted the file. A call that
+/// returns as it is cancelled keeps its output.
 async fn until_complete_or_cut<F>(
     put: F,
-    cut_tx: oneshot::Sender<Cut>,
+    cutter: ReaderCutter,
     abort: &mut AbortSubscription,
     stall: &StallWatch,
     logger: &slog::Logger,
@@ -325,8 +431,15 @@ where
         Ok(result) => return Ok(result),
         Err(cut) => cut,
     };
-    // The reader is gone only once `put` has returned, which it has not.
-    let _ = cut_tx.send(cut);
+    let cut_short = cutter.cut(cut);
+    if !cut_short {
+        slog::debug!(
+            logger,
+            "The upload had reached its end when {:?} came; waiting for the backend to store it",
+            cut
+        );
+        return Ok(backend_call_output(putting.await));
+    }
     let ended = tokio::time::timeout(ABORTED_CALL_GRACE, &mut putting).await;
     if let Ok(joined) = ended {
         return Ok(backend_call_output(joined));
@@ -976,11 +1089,10 @@ where
         };
         let start_time = Instant::now();
         let stall = StallWatch::new(self.stall_timeout);
-        let (cut_tx, cut_rx) = oneshot::channel();
         let cut = Arc::new(OnceLock::new());
-        let input = AbortableReader::new(input, cut_rx, Arc::clone(&cut), stall.clone());
+        let (input, cutter) = abortable_reader(input, Arc::clone(&cut), stall.clone());
         let put = Self::put(&self.storage, &self.user, input, path.clone(), start_pos);
-        let put_result = until_complete_or_cut(put, cut_tx, abort, &stall, &self.logger).await;
+        let put_result = until_complete_or_cut(put, cutter, abort, &stall, &self.logger).await;
         let duration = start_time.elapsed();
         let put_result = match put_result {
             Ok(put_result) => put_result,
@@ -1079,11 +1191,10 @@ where
         };
         let start_time = Instant::now();
         let stall = StallWatch::new(self.stall_timeout);
-        let (cut_tx, cut_rx) = oneshot::channel();
         let cut = Arc::new(OnceLock::new());
-        let input = AbortableReader::new(input, cut_rx, Arc::clone(&cut), stall.clone());
+        let (input, cutter) = abortable_reader(input, Arc::clone(&cut), stall.clone());
         let put = Self::put(&self.storage, &self.user, input, path.clone(), start_pos);
-        let put_result = until_complete_or_cut(put, cut_tx, abort, &stall, &self.logger).await;
+        let put_result = until_complete_or_cut(put, cutter, abort, &stall, &self.logger).await;
         let duration = start_time.elapsed();
         let put_result = match put_result {
             Ok(put_result) => put_result,
@@ -1693,8 +1804,8 @@ impl ListCommand {
 #[cfg(test)]
 mod tests {
     use super::{
-        ABORTED_CALL_GRACE, AbortableReader, AbortedBackendCall, AbortedBackendCalls, CancelAbortedCallOnExit, Cut, Settled, StallWatch, abortable_writer,
-        nlst_failure, until_complete_or_cut, until_sent_or_cut, wait_for_command,
+        ABORTED_CALL_GRACE, AbortedBackendCall, AbortedBackendCalls, CancelAbortedCallOnExit, Cut, ReaderCutter, Settled, StallWatch, abortable_reader,
+        abortable_writer, nlst_failure, until_complete_or_cut, until_sent_or_cut, wait_for_command,
     };
     use crate::server::chancomms::{DataChanCmd, QueuedCommand, transfer_handle};
     use crate::storage::{Error, ErrorKind};
@@ -1807,9 +1918,8 @@ mod tests {
     async fn an_upload_whose_client_sends_nothing_is_cut_short_as_stalled() {
         let (connection, _client) = tokio::io::duplex(8);
         let stall = StallWatch::new(STALL);
-        let (cut_tx, cut_rx) = oneshot::channel();
         let cut = Arc::new(OnceLock::new());
-        let mut input = AbortableReader::new(connection, cut_rx, Arc::clone(&cut), stall.clone());
+        let (mut input, cutter) = abortable_reader(connection, Arc::clone(&cut), stall.clone());
         let put = async move {
             let mut buffer = Vec::new();
             let read = tokio::io::AsyncReadExt::read_to_end(&mut input, &mut buffer).await;
@@ -1818,7 +1928,7 @@ mod tests {
         let (_handle, mut abort) = transfer_handle(1, true);
         let logger = slog::Logger::root(slog::Discard, slog::o!());
 
-        let put_result = tokio::time::timeout(PATIENCE, until_complete_or_cut(put, cut_tx, &mut abort, &stall, &logger)).await;
+        let put_result = tokio::time::timeout(PATIENCE, until_complete_or_cut(put, cutter, &mut abort, &stall, &logger)).await;
         assert_eq!(put_result.expect("the stalled upload was not cut short"), Ok(Err(std::io::ErrorKind::TimedOut)));
         assert_eq!(cut.get(), Some(&Cut::Stalled));
     }
@@ -1829,19 +1939,53 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn abor_after_the_upload_reached_eof_cuts_nothing_short() {
         let (connection, mut client) = tokio::io::duplex(8);
-        let (cut_tx, cut_rx) = oneshot::channel();
         let cut = Arc::new(OnceLock::new());
-        let mut input = AbortableReader::new(connection, cut_rx, Arc::clone(&cut), StallWatch::new(PATIENCE));
+        let (mut input, cutter) = abortable_reader(connection, Arc::clone(&cut), StallWatch::new(PATIENCE));
         tokio::io::AsyncWriteExt::write_all(&mut client, b"file").await.unwrap();
         drop(client);
 
         let mut buffer = Vec::new();
         let read = tokio::io::AsyncReadExt::read_to_end(&mut input, &mut buffer).await;
         assert_eq!(read.map_err(|err| err.kind()), Ok(4));
-        cut_tx.send(Cut::Abor).unwrap();
+        assert!(!cutter.cut(Cut::Abor), "ABOR cut short an upload whose reader had returned EOF");
         let read = tokio::io::AsyncReadExt::read(&mut input, &mut [0; 8]).await;
         assert_eq!(read.map_err(|err| err.kind()), Ok(0));
         assert_eq!(cut.get(), None);
+    }
+
+    /// A data connection at its end that cuts its upload short, through the cutter it is handed, as it is
+    /// polled for the EOF it then returns: ABOR arriving while the read that finds EOF runs.
+    struct CutAsEofIsRead(Arc<std::sync::Mutex<Option<ReaderCutter>>>);
+
+    impl tokio::io::AsyncRead for CutAsEofIsRead {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let cutter = self.0.lock().unwrap().take();
+            if let Some(cutter) = cutter {
+                assert!(cutter.cut(Cut::Abor), "a cut before EOF cut nothing short");
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    // The cut and EOF at the same moment: ABOR taken while the read that finds EOF runs comes first, so
+    // the transfer, answering 426 for the cut, and the backend agree. The read fails for the cut rather
+    // than return EOF, and so does every later one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cut_taken_while_the_eof_is_read_fails_that_read() {
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let cut = Arc::new(OnceLock::new());
+        let (mut input, cutter) = abortable_reader(CutAsEofIsRead(Arc::clone(&slot)), Arc::clone(&cut), StallWatch::new(PATIENCE));
+        *slot.lock().unwrap() = Some(cutter);
+
+        let read = tokio::io::AsyncReadExt::read(&mut input, &mut [0; 8]).await;
+        assert_eq!(read.map_err(|err| err.kind()), Err(std::io::ErrorKind::ConnectionAborted));
+        assert_eq!(cut.get(), Some(&Cut::Abor));
+        let read = tokio::io::AsyncReadExt::read(&mut input, &mut [0; 8]).await;
+        assert_eq!(read.map_err(|err| err.kind()), Err(std::io::ErrorKind::ConnectionAborted));
     }
 
     // A read into a buffer with no room returns nothing without being EOF: the connection answers it at once
@@ -1850,9 +1994,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_read_with_no_room_before_the_data_arrives_is_not_eof() {
         let (connection, mut client) = tokio::io::duplex(8);
-        let (_cut_tx, cut_rx) = oneshot::channel();
         let cut = Arc::new(OnceLock::new());
-        let mut input = AbortableReader::new(connection, cut_rx, Arc::clone(&cut), StallWatch::new(PATIENCE));
+        let (mut input, _cutter) = abortable_reader(connection, Arc::clone(&cut), StallWatch::new(PATIENCE));
         let polled = std::future::poll_fn(|cx| {
             let mut no_room = tokio::io::ReadBuf::new(&mut []);
             tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut input), cx, &mut no_room)

@@ -24,12 +24,17 @@
 - libunftp: Keep an upload finished once its reader has returned EOF. A backend that read again after EOF, as a
   framing layer or a `read_to_end` after a `read_exact` does, got `ConnectionAborted` when `ABOR` or a data stall
   came in between, and the whole upload was answered `426` as if cut short. Such a read now returns EOF again.
+  Neither `ABOR` nor the end of the control connection cancels the backend's `put` once its reader has returned
+  EOF: the server waits for it however long it takes, answers the upload by what it returns, and an `ABOR` sent
+  meanwhile with `226` after that. An `ABOR` during a commit longer than 5 seconds used to cancel the call and
+  answer `426`, so a backend that stored the file in a task of its own kept it while the client was told the
+  upload failed, and one that stored it inside `put` was stopped halfway.
 - libunftp: Hold an `ABOR` sent behind the first one of a transfer until the transfer ends, like any other command,
   and answer it then as an `ABOR` with no transfer in progress. Each used to be counted for a `226` kept until the
   transfer's end, so a client streaming `ABOR` while the backend finished an upload grew the session's memory
   without bound; now the cap on held commands stops reading the control connection.
-- libunftp: Wait for a backend's `put` after `ABOR` or a data stall cut the upload short only for the grace an aborted
-  download gets (5 seconds), then cancel the call (drop its future) and, once it is dropped, answer the upload with
+- libunftp: Wait for a backend's `put` after `ABOR` or a data stall cut an upload short before its end only for the
+  grace an aborted download gets (5 seconds), then cancel the call (drop its future) and, once it is dropped, answer the upload with
   `426` and the `ABOR` with `226`. The server stops waiting then; what the backend does inside the dropped future
   is recalled with it, but a write it already handed to a thread or a remote store may still land, so the `put`
   documentation now tells a backend to stage an upload and publish it in one atomic step. A `put` that never
@@ -38,9 +43,9 @@
 - libunftp: End a session's transfer whenever its control connection ends, not only on `QUIT`: on the client's
   close, the idle timeout, a closing error, a failed handler or the server's shutdown, a transfer command still
   waiting for its data connection is cancelled and a transfer in progress is aborted, as RFC 959 has an unexpected
-  close do; the backend call of a download or a listing so aborted is cancelled at once, an upload's after the
-  grace `ABOR` gives it. A data connection the client opened afterwards to a passive port still ran the upload with
-  no one to answer it.
+  close do; the backend call of a download or a listing so aborted is cancelled at once, that of an upload cut
+  short before its end after the grace `ABOR` gives it, and that of an upload read to its end never. A data
+  connection the client opened afterwards to a passive port still ran the upload with no one to answer it.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's
@@ -200,8 +205,8 @@
   `426 Data connection stalled; transfer aborted` and its data connection closed at once. A `STOR`, `APPE` or
   `STOU` that stalls has its data connection closed at the backend's next read, which fails, and gets the same
   `426` once the backend returns, whatever it makes of the failure. An upload stops counting once the backend has
-  read it to EOF: the time the backend then takes to store it is no stall, however long, and only `ABOR` or the
-  end of the session cuts it short. A download whose client stopped reading, or an
+  read it to EOF: the time the backend then takes to store it is no stall, however long, and nothing cuts it
+  short, `ABOR` and the end of the session included. A download whose client stopped reading, or an
   upload whose client sent nothing, held the transfer, and the session, open for good, since a transfer in
   progress holds off the idle session timeout.
 - unftp-core: Document that a stalled transfer's reads in `StorageBackend::put`, and writes in `get_into`, fail

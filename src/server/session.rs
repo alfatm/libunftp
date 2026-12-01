@@ -312,7 +312,9 @@ where
     /// connection is cancelled, so that the connection is closed if the client opens it later, and a
     /// transfer in progress is aborted as by ABOR. RFC 959 (section 4.1.1, QUIT) has an unexpected close of
     /// the control connection take the effective action of an abort; with no one to answer, a transfer left
-    /// to run would hold the backend, and a data port still listening keeps the session alive.
+    /// to run would hold the backend, and a data port still listening keeps the session alive. An upload
+    /// already read to its end is complete, so the abort no more cuts it short than ABOR does: its backend
+    /// call stores it, with no one left to answer.
     pub(crate) fn abort_transfer_on_exit(&mut self) {
         let cancelled = self.cancel_queued_transfer();
         if !cancelled && let Some(transfer) = self.transfer.as_ref() {
