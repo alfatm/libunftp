@@ -1693,8 +1693,8 @@ impl ListCommand {
 #[cfg(test)]
 mod tests {
     use super::{
-        ABORTED_CALL_GRACE, AbortableReader, AbortedBackendCall, AbortedBackendCalls, Cut, Settled, StallWatch, abortable_writer, nlst_failure,
-        until_complete_or_cut, until_sent_or_cut, wait_for_command,
+        ABORTED_CALL_GRACE, AbortableReader, AbortedBackendCall, AbortedBackendCalls, CancelAbortedCallOnExit, Cut, Settled, StallWatch, abortable_writer,
+        nlst_failure, until_complete_or_cut, until_sent_or_cut, wait_for_command,
     };
     use crate::server::chancomms::{DataChanCmd, QueuedCommand, transfer_handle};
     use crate::storage::{Error, ErrorKind};
@@ -1924,5 +1924,26 @@ mod tests {
         let kept = calls.take().expect("the aborted call was not kept again");
         assert!(!kept.cancel.is_finished(), "the aborted call was cancelled");
         assert_eq!(kept.deadline, deadline, "the aborted call got a new grace");
+    }
+
+    // A call kept once the control loop has ended is cancelled at once: the transfer the loop's end aborts
+    // keeps its call only after the loop is gone, and with no transfer left to settle it, it would run until
+    // the session itself is freed, which a task holding the session (a PORT still connecting) delays.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_kept_after_the_control_loop_ended_is_cancelled_at_once() {
+        let calls = AbortedBackendCalls::default();
+        drop(CancelAbortedCallOnExit(calls.clone()));
+        let call = tokio::spawn(std::future::pending::<()>());
+        let cancel = call.abort_handle();
+
+        calls.keep(AbortedBackendCall::new(call));
+        assert!(calls.take().is_none(), "the call was kept after the control loop ended");
+        let cancelled = tokio::time::timeout(PATIENCE, async {
+            while !cancel.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(cancelled.is_ok(), "the call kept after the control loop ended still runs");
     }
 }
