@@ -404,7 +404,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
 /// read has returned EOF by then. Such an upload is whole and `put` is storing it, so it is never
 /// cancelled: it is waited for however long it takes, and the upload is answered by what it returns, the
 /// ABOR after it as one with no transfer left to abort (RFC 959, section 4.1.3). No stall comes after EOF.
-/// Cancelled, a backend that stores in a task of its own would store the file after the client was told
+/// A call still running past [`ABORTED_CALL_GRACE`] is logged as a warning, once. Cancelled, a backend that stores in a task of its own would store the file after the client was told
 /// the upload failed, and one that stores inside `put` would be stopped halfway through. This holds once
 /// the control loop has ended too: its end aborts the transfer as ABOR does, and `put` ends in this task
 /// with no one to answer, one call for the session's one transfer. Until `put` returns, `shutdown_hold`
@@ -442,9 +442,23 @@ where
             "The upload had reached its end when {:?} came; waiting for the backend to store it",
             cut
         );
-        let stored = backend_call_output(putting.await);
+        // A commit that hangs holds the session's transfer, and a graceful shutdown, for as long as it
+        // hangs: told once, past the grace a cut upload gets, so that an operator sees what holds them.
+        let stored = tokio::time::timeout(ABORTED_CALL_GRACE, &mut putting).await;
+        let stored = match stored {
+            Ok(joined) => joined,
+            Err(_) => {
+                slog::warn!(
+                    logger,
+                    "The storage backend has not stored an upload read to its end within {} of {:?}; still waiting for it",
+                    HumanDuration(ABORTED_CALL_GRACE),
+                    cut
+                );
+                putting.await
+            }
+        };
         drop(shutdown_hold);
-        return Ok(stored);
+        return Ok(backend_call_output(stored));
     }
     // The call is cancelled after the grace anyway, so the shutdown need not wait for it.
     drop(shutdown_hold);
@@ -1962,6 +1976,70 @@ mod tests {
         let read = tokio::io::AsyncReadExt::read(&mut input, &mut [0; 8]).await;
         assert_eq!(read.map_err(|err| err.kind()), Ok(0));
         assert_eq!(cut.get(), None);
+    }
+
+    /// Keeps the messages logged at warning level.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Warnings {
+        fn taken(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl slog::Drain for Warnings {
+        type Ok = ();
+        type Err = slog::Never;
+
+        fn log(&self, record: &slog::Record<'_>, _values: &slog::OwnedKVList) -> Result<(), slog::Never> {
+            if record.level() == slog::Level::Warning {
+                self.0.lock().unwrap().push(record.msg().to_string());
+            }
+            Ok(())
+        }
+    }
+
+    // A backend that hangs while it stores an upload read to its end holds the session's transfer, and a
+    // graceful shutdown, for as long as it hangs, since the call is never cancelled: once ABOR has come and
+    // the call runs past the grace a cut upload gets, a warning says so, and the call is still waited for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_commit_hanging_past_the_grace_after_abor_is_warned_of() {
+        let (connection, mut client) = tokio::io::duplex(8);
+        let stall = StallWatch::new(PATIENCE);
+        let (mut input, cutter) = abortable_reader(connection, Arc::new(OnceLock::new()), stall.clone());
+        let (read_to_eof, eof_read) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let put = async move {
+            let mut buffer = Vec::new();
+            let read = tokio::io::AsyncReadExt::read_to_end(&mut input, &mut buffer).await;
+            read_to_eof.send(()).unwrap();
+            released.await.unwrap();
+            read.map_err(|err| err.kind())
+        };
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"file").await.unwrap();
+        drop(client);
+        let (handle, mut abort) = transfer_handle(1, true);
+        let warnings = Warnings::default();
+        let logger = slog::Logger::root(warnings.clone(), slog::o!());
+        let waiting = until_complete_or_cut(put, cutter, None, &mut abort, &stall, &logger);
+        tokio::pin!(waiting);
+
+        tokio::select! {
+            put_result = &mut waiting => panic!("the upload ended before it was released: {put_result:?}"),
+            read = eof_read => read.unwrap(),
+        }
+        handle.abort();
+        let early = tokio::time::timeout(ABORTED_CALL_GRACE - Duration::from_millis(500), &mut waiting).await;
+        assert!(early.is_err(), "the commit ended before it was released: {early:?}");
+        assert_eq!(warnings.taken(), Vec::<String>::new(), "warned of a commit within the grace");
+        let late = tokio::time::timeout(Duration::from_secs(1), &mut waiting).await;
+        assert!(late.is_err(), "the commit ended before it was released: {late:?}");
+        let warned = warnings.taken();
+        assert_eq!(warned.len(), 1, "not warned once of a commit past the grace: {warned:?}");
+        release.send(()).unwrap();
+        let put_result = tokio::time::timeout(PATIENCE, waiting).await;
+        assert_eq!(put_result.expect("the released commit did not end"), Ok(Ok(4)));
     }
 
     /// A data connection at its end that cuts its upload short, through the cutter it is handed, as it is
