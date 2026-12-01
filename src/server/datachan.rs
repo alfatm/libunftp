@@ -1688,6 +1688,31 @@ mod tests {
         assert_eq!(cut.get(), None);
     }
 
+    // A read into a buffer with no room returns nothing without being EOF: the connection answers it at once
+    // whether or not data is still to come. A backend that polls so before the data has arrived reads the
+    // whole upload afterwards, rather than a truncated one stored and answered 226.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_read_with_no_room_before_the_data_arrives_is_not_eof() {
+        let (connection, mut client) = tokio::io::duplex(8);
+        let (_cut_tx, cut_rx) = oneshot::channel();
+        let cut = Arc::new(OnceLock::new());
+        let mut input = AbortableReader::new(connection, cut_rx, Arc::clone(&cut), StallWatch::new(PATIENCE));
+        let polled = std::future::poll_fn(|cx| {
+            let mut no_room = tokio::io::ReadBuf::new(&mut []);
+            tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut input), cx, &mut no_room)
+        })
+        .await;
+        assert_eq!(polled.map_err(|err| err.kind()), Ok(()));
+
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"file").await.unwrap();
+        drop(client);
+        let mut buffer = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut input, &mut buffer).await;
+        assert_eq!(read.map_err(|err| err.kind()), Ok(4));
+        assert_eq!(buffer, b"file");
+        assert_eq!(cut.get(), None);
+    }
+
     // A stall timeout beyond what the clock counts, such as Duration::MAX, never stalls, rather than
     // overflowing the clock.
     #[test]
