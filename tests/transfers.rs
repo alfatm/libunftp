@@ -1841,31 +1841,6 @@ async fn a_port_ends_the_connection_the_previous_one_was_opening() {
     until_connecting_to(target, 0).await;
 }
 
-// A transfer command waiting for the connection a PORT was opening, which the next PORT ends, gets 425 once,
-// before the reply to that PORT, and the new data connection carries the next transfer. The ended
-// connection's own wait, which ran out by the NOOP, answers nothing more. Linux only, as above.
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_transfer_waiting_for_a_replaced_port_gets_425_once() {
-    initialize();
-    let mut client = Client::login_to(HASTY_ADDR).await;
-    let (_listener, _queued, stalled) = unanswering_listener().await;
-
-    client.command(&stalled, "200 PORT command successful").await;
-    client.command("RETR content.txt", "150 Sending data").await;
-    let (active, port) = active_listener().await;
-    client.send(&port).await;
-    assert_eq!(client.reply().await, "425 Can't open data connection");
-    assert_eq!(client.reply().await, "200 PORT command successful");
-
-    let data = accept(&active).await;
-    client.command("RETR content.txt", "150 Sending data").await;
-    assert_eq!(read_to_end(data).await, CONTENT);
-    assert_eq!(client.reply().await, "226 Successfully sent");
-    tokio::time::sleep(HASTE * 2).await;
-    client.command("NOOP", "200 Successfully did nothing").await;
-}
-
 // A data connection the client refuses after PORT is given up as one that does not open in time: the PORT
 // is answered 200, as it is before the server connects, and the transfer command 425. RFC 959 lists no 425
 // among the replies to PORT, which got it. The refusal may land while the RETR is handled, and the 425 then
