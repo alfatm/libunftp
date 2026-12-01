@@ -30,6 +30,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 struct Settings {
     passive_ports: RangeInclusive<u16>,
     idle_session_secs: Option<u64>,
+    help_text: Option<Vec<String>>,
 }
 
 impl Settings {
@@ -37,6 +38,7 @@ impl Settings {
         Settings {
             passive_ports,
             idle_session_secs: None,
+            help_text: None,
         }
     }
 }
@@ -56,6 +58,9 @@ async fn serve(settings: Settings) -> SocketAddr {
                 .passive_ports(settings.passive_ports);
             if let Some(secs) = settings.idle_session_secs {
                 builder = builder.idle_session_timeout(secs);
+            }
+            if let Some(lines) = settings.help_text {
+                builder = builder.help_text(lines);
             }
             tokio::spawn(builder.build().unwrap().service(stream));
         }
@@ -90,11 +95,12 @@ impl Client {
         self.commands.write_all(format!("{command}\r\n").as_bytes()).await.unwrap();
     }
 
-    /// The next reply line, without its line break.
+    /// The next reply line, without its line break. Fails once the server has closed the connection.
     async fn reply(&mut self) -> String {
         let mut line = String::new();
         let read = tokio::time::timeout(PATIENCE, self.replies.read_line(&mut line)).await;
-        read.expect("no reply in time").unwrap();
+        let read = read.expect("no reply in time").unwrap();
+        assert_ne!(read, 0, "the server closed the control connection");
         line.trim_end_matches("\r\n").to_owned()
     }
 
@@ -186,16 +192,16 @@ async fn a_passive_port_closes_with_its_session() {
 
 // A client that reads no reply cannot hold a passive port for good. This one sends PASV after PASV without
 // reading, with a small receive buffer, until the server's write of a 227 blocks on the full connection; the
-// port that reply names would wait for its client only once the reply is written. The write is bounded by
-// the idle session timeout: the server then closes the control connection, which the client's next write
-// finds reset, and the session's port with it, so neither port of the range listens any more.
+// port that reply names would wait for its client only once the reply is written. Once the write has made
+// no progress for the idle session timeout, the server closes the control connection, which the client's
+// next write finds reset, and the session's port with it, so neither port of the range listens any more.
 #[tokio::test(flavor = "current_thread")]
 async fn a_client_that_reads_no_reply_cannot_hold_a_passive_port() {
     const PORTS: RangeInclusive<u16> = 2236..=2237;
     const IDLE_SECS: u64 = 1;
     let addr = serve(Settings {
-        passive_ports: PORTS,
         idle_session_secs: Some(IDLE_SECS),
+        ..Settings::passive_ports(PORTS)
     })
     .await;
     let socket = TcpSocket::new_v4().unwrap();
@@ -212,4 +218,45 @@ async fn a_client_that_reads_no_reply_cannot_hold_a_passive_port() {
         assert_refused(port).await;
     }
     drop(replies);
+}
+
+// A write of replies is bounded by the time it makes no progress, not by its length: a client that reads a
+// long reply slowly but steadily, over several times the idle session timeout, gets all of it, and its
+// session goes on. The reply is a HELP text of some megabytes, beyond what the connection's buffers hold;
+// the client reads it a piece at a time with a pause after each, as a client on a slow link would.
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_but_steady_reader_of_a_long_reply_is_not_cut_off() {
+    const IDLE_SECS: u64 = 1;
+    const LINES: usize = 100_000;
+    const LINES_A_READ: usize = 200;
+    const PAUSE: Duration = Duration::from_millis(5);
+    let mut help_text = vec!["x".repeat(80); LINES - 1];
+    help_text.push("the end".to_owned());
+    let addr = serve(Settings {
+        idle_session_secs: Some(IDLE_SECS),
+        help_text: Some(help_text),
+        ..Settings::passive_ports(2239..=2239)
+    })
+    .await;
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 * 1024).unwrap();
+    let mut client = Client::login_on(socket.connect(addr).await.unwrap()).await;
+
+    client.send("HELP").await;
+    let started = tokio::time::Instant::now();
+    let mut lines = vec![client.reply().await];
+    while !lines.last().unwrap().starts_with("214 ") {
+        if lines.len() % LINES_A_READ == 0 {
+            tokio::time::sleep(PAUSE).await;
+        }
+        lines.push(client.reply().await);
+    }
+    let took = started.elapsed();
+    assert_eq!(lines.len(), LINES);
+    assert_eq!(lines.last().unwrap(), "214 the end");
+    assert!(
+        took > Duration::from_secs(2 * IDLE_SECS),
+        "the reply took {took:?} to read, too little to tell a bound on progress from one on the write's length"
+    );
+    client.command("NOOP", "200 Successfully did nothing").await;
 }

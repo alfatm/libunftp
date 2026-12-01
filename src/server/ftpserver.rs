@@ -582,10 +582,13 @@ where
     /// A session that sends no command for that long, with no transfer in progress, is answered
     /// `421 Session timed out. Closing control connection` and its control connection is closed.
     ///
-    /// The same time bounds each write of replies to the control connection, in a transfer too: a client
-    /// that reads no reply for that long, once the connection's buffers are full, has its control
-    /// connection closed without a reply. The server reads no command while it writes, so without this
-    /// bound such a session, and the passive port whose reply it was writing, stayed open for good.
+    /// The same time bounds how long a write of replies to the control connection may make no progress,
+    /// in a transfer too: once the connection's buffers are full, a write that the connection accepts no
+    /// byte of for that long, because the client reads nothing, ends the session, and its control
+    /// connection is closed without a reply. The time counts from the last bytes the connection accepted,
+    /// so a client that reads a long reply slowly but steadily gets all of it, however long it takes. The
+    /// server reads no command while it writes, so without this bound a session whose client stopped
+    /// reading, and the passive port whose reply it was writing, stayed open for good.
     ///
     /// # Example
     ///
