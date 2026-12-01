@@ -40,6 +40,9 @@ const STOR_CWD_PASSIVE: RangeInclusive<u16> = 2194..=2194;
 const PROT_P_ADDR: &str = "127.0.0.1:2195";
 const PROT_P_PASSIVE: RangeInclusive<u16> = 2196..=2196;
 
+/// The reply to a transfer command given without PROT P where data TLS is required (RFC 4217, section 10.2).
+const PROT_SETTING_REFUSED: &str = "521 Data connection cannot be opened with this PROT setting";
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -215,7 +218,8 @@ async fn wait_until_taken(addr: SocketAddr) {
 
 // With TLS required on the data channel, no command sets up a data connection while PROT P is not in
 // force: EPSV and PORT are refused as PASV is, with 534 "Request denied for policy reasons" (RFC 2228,
-// section 3), so that no transfer runs over a plain data connection.
+// section 3), so that no transfer runs over a plain data connection. A transfer command is refused with 521,
+// RFC 4217's reply for a PROT setting the server does not accept for it.
 #[tokio::test(flavor = "current_thread")]
 async fn epsv_and_port_without_prot_p_are_refused_where_data_tls_is_required() {
     serve(EPSV_REFUSED_ADDR, FtpsRequired::All, None);
@@ -224,7 +228,7 @@ async fn epsv_and_port_without_prot_p_are_refused_where_data_tls_is_required() {
     client.command("EPSV", refused).await;
     client.command("PORT 127,0,0,1,4,1", refused).await;
     client.command("PASV", refused).await;
-    client.command("RETR /a/f", refused).await;
+    client.command("RETR /a/f", PROT_SETTING_REFUSED).await;
 }
 
 // With TLS required on the data channel for accounts, a user other than anonymous gets no data connection
@@ -238,7 +242,7 @@ async fn accounts_need_prot_p_and_anonymous_does_not_where_data_tls_is_required_
     client.command("EPSV", refused).await;
     client.command("PORT 127,0,0,1,4,1", refused).await;
     client.command("PASV", refused).await;
-    client.command("RETR /a/f", refused).await;
+    client.command("RETR /a/f", PROT_SETTING_REFUSED).await;
     client.command("PROT C", "534 Cannot downgrade the data channel, TLS enforced.").await;
     client.command("PROT P", "200 PROT OK. Securing data channel").await;
     client.epsv().await;
@@ -265,7 +269,7 @@ async fn a_transfer_refused_for_want_of_prot_p_ends_the_rest_offset() {
     serve(REST_ADDR, FtpsRequired::All, None);
     let mut client = Client::login_over_tls(REST_ADDR).await;
     client.command("REST 4", "350 Restarting at 4. Now send STORE or RETRIEVE.").await;
-    client.command("RETR /a/f", "534 A TLS connection is required on the data channel").await;
+    client.command("RETR /a/f", PROT_SETTING_REFUSED).await;
     client.command("PROT P", "200 PROT OK. Securing data channel").await;
     let addr = client.epsv().await;
     client.command("RETR /a/f", "150 Sending data").await;

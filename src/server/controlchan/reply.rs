@@ -168,6 +168,10 @@ pub enum ReplyCode {
     NeedAccountToStore = 532,
     /// 533 Denied for policy reasons.
     Resp533 = 533,
+    /// 521 Data connection cannot be opened with this PROT setting ([RFC 4217, section 10.2]).
+    ///
+    /// [RFC 4217, section 10.2]: https://www.rfc-editor.org/rfc/rfc4217#section-10.2
+    ProtSettingRefused = 521,
     /// 534 Could not connect to server — policy requires SSL.
     FtpsRequired = 534,
     /// 550 Requested action not taken. File unavailable.

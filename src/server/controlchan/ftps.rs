@@ -143,6 +143,13 @@ where
             // accepted one consumes it whether or not the transfer starts. A refused one consumes it too, or
             // the client's next transfer would start at an offset given for another.
             self.session.lock().await.start_pos = 0;
+            // RFC 4217, section 10.2: the transfer commands "may be rejected before any 1xx message due to
+            // an incorrect PROT setting. [...] The reply to indicate that the PROT setting is incorrect is
+            // '521 data connection cannot be opened with this PROT setting'".
+            return Ok(Reply::new(
+                ReplyCode::ProtSettingRefused,
+                "Data connection cannot be opened with this PROT setting",
+            ));
         }
         Ok(Reply::new(ReplyCode::FtpsRequired, "A TLS connection is required on the data channel"))
     }
@@ -212,7 +219,7 @@ mod tests {
             ftps_requirement: FtpsRequired::All,
             next: handled,
         };
-        let refused = Reply::new(ReplyCode::FtpsRequired, "A TLS connection is required on the data channel");
+        let refused = Reply::new(ReplyCode::ProtSettingRefused, "Data connection cannot be opened with this PROT setting");
         let passed = Reply::new(ReplyCode::CommandOkay, "handled");
 
         for command in transfer_commands() {
