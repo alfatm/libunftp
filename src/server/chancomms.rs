@@ -55,7 +55,9 @@ impl TransferHandle {
         self.id
     }
 
-    /// Asks the transfer to abort. Each ABOR is answered once the transfer's final reply is written.
+    /// Asks the transfer to abort: for the first ABOR read during the transfer, or as the control loop
+    /// ends. The control loop answers each abort counted with a 226 right after the transfer's final reply;
+    /// an ABOR read behind the first waits for the transfer's end and is answered as one with no transfer.
     pub fn abort(&self) {
         self.aborts.send_modify(|aborts| *aborts += 1);
     }

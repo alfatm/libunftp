@@ -1983,9 +1983,9 @@ async fn abor_during_the_data_connections_tls_handshake_keeps_the_upload_from_th
 // put called after the ABOR would lose the file's content. The APPE's backend holds the size lookup it
 // starts with, and the ABOR is answered with 426 and 226 at once, during that lookup, rather than once the
 // backend answers it, which a backend that holds the lookup would never do. The lookup, let go afterwards,
-// ends without the upload reaching put, and what it returned is dropped once the session ends. The data connection was opened before the APPE, so the transfer
-// is in progress from the APPE on, and the ABOR is counted for it rather than cancelling a transfer
-// waiting for its data connection.
+// ends without the upload reaching put, and what it returned is dropped once the session ends. The data
+// connection was opened before the APPE, so the transfer is in progress from the APPE on, and the ABOR is
+// counted for it rather than cancelling a transfer waiting for its data connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_aborted_before_put_is_called_never_reaches_put() {
     initialize();
