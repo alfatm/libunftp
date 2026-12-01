@@ -381,6 +381,11 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// `input`, so one that arrives after `input` has reached EOF finds the upload finished, and the
     /// server answers it by what `put` returns.
     ///
+    /// After `ABOR` or a stall, the server waits for `put` to return for 5 seconds at most. A call
+    /// still running then is cancelled (its future dropped), and the upload is answered `426` once it
+    /// is: the client is told the upload failed, so it must not land afterwards. A backend that
+    /// finishes the write from a task or thread of its own stops it when the future is dropped.
+    ///
     /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte was read from
     /// `input` for the server's data stall timeout, and the server has closed the data connection.
     /// The clock runs from the data connection's opening and from each read that returns bytes, so

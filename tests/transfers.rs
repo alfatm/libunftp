@@ -2214,8 +2214,9 @@ async fn abors_streamed_during_an_upload_wait_behind_the_first() {
 }
 
 // A backend that does not end an upload cut short by ABOR holds neither the transfer nor the session: the
-// server waits for it only for the grace an aborted download gets, then answers the upload with 426 and
-// the ABOR with 226, and the session goes on. The backend's call is cancelled as the session ends.
+// server waits for it only for the grace an aborted download gets, then cancels the call, and answers the
+// upload with 426 and the ABOR with 226 only once the backend has dropped it. Told the upload failed, the
+// client may delete the file or store another; an upload left to land afterwards would undo that.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_the_backend_holds_after_abor_is_answered_within_the_grace() {
     initialize();
@@ -2236,9 +2237,8 @@ async fn an_upload_the_backend_holds_after_abor_is_answered_within_the_grace() {
     read.expect("the upload was not answered within the grace").unwrap();
     assert_eq!(aborted, "426 Connection closed; transfer aborted\r\n");
     assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(seen.try_recv(), Ok(Seen::Cancelled), "the upload's call outlived its 426");
     client.command("NOOP", "200 Successfully did nothing").await;
-    client.command("QUIT", "221 Bye!").await;
-    assert_eq!(next(&mut seen).await, Seen::Cancelled);
 }
 
 /// Reads the control connection to its end, which the server closes once its control loop has ended.

@@ -7,9 +7,10 @@
   transfer's end, so a client streaming `ABOR` while the backend finished an upload grew the session's memory
   without bound; now the cap on held commands stops reading the control connection.
 - libunftp: Wait for a backend's `put` after `ABOR` or a data stall cut the upload short only for the grace an aborted
-  download gets (5 seconds), then answer the upload with `426` and the `ABOR` with `226`, and leave the call to be
-  cancelled by the next transfer or the end of the session. A `put` that never returned held the session forever,
-  with the `ABOR` unanswered and the idle timeout off. `APPE`'s size lookup runs under `ABOR` and the stall timeout
+  download gets (5 seconds), then cancel the call (drop its future) and, once it is dropped, answer the upload with
+  `426` and the `ABOR` with `226`. An upload answered `426` so never lands afterwards, after the client has deleted
+  or replaced the file. A `put` that never returned held the session forever, with the `ABOR` unanswered and the
+  idle timeout off. `APPE`'s size lookup runs under `ABOR` and the stall timeout
   too, so an `ABOR` sent during it is answered at once.
 - libunftp: End a session's transfer whenever its control connection ends, not only on `QUIT`: on the client's
   close, the idle timeout, a closing error, a failed handler or the server's shutdown, a transfer command still
