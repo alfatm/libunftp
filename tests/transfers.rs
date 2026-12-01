@@ -50,9 +50,15 @@ const HASTY_ADDR: &str = "127.0.0.1:2162";
 const HASTE: Duration = Duration::from_millis(500);
 
 /// The same server as at [`HASTY_ADDR`], without FTPS, in pooled listener mode: its passive ports listen
-/// all the time, and the switchboard hands each connection to the session it belongs to.
+/// all the time, and the switchboard hands each connection to the session it belongs to. Active mode is on
+/// too, so that a session may set its data connection up by PORT after a PASV.
 const POOLED_ADDR: &str = "127.0.0.1:2163";
 const POOLED_PASSIVE_PORTS: std::ops::RangeInclusive<u16> = 2180..=2182;
+
+/// The server at [`POOLED_ADDR`] with a single passive port, which a session's own reservation holds, so
+/// that its next `PASV` cannot allocate one.
+const POOLED_SINGLE_ADDR: &str = "127.0.0.1:2183";
+const POOLED_SINGLE_PASSIVE_PORT: std::ops::RangeInclusive<u16> = 2184..=2184;
 
 /// The FTPS server, cutting short a transfer once no byte has moved on its data connection for [`STALL`].
 const STALLING_ADDR: &str = "127.0.0.1:2172";
@@ -517,11 +523,12 @@ async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_time
     server.listen(addr).await.unwrap();
 }
 
-async fn run_pooled_with_test_storage(addr: &'static str) {
+async fn run_pooled_with_test_storage(addr: &'static str, passive_ports: std::ops::RangeInclusive<u16>) {
     let server = ServerBuilder::new(Box::new(|| TestStorage))
         .authenticator(Arc::new(TestAuthenticator {}))
         .greeting("Welcome test")
-        .passive_ports(POOLED_PASSIVE_PORTS)
+        .active_passive_mode(ActivePassiveMode::ActiveAndPassive)
+        .passive_ports(passive_ports)
         .pooled_listener_mode()
         .passive_accept_timeout(HASTE)
         .build()
@@ -564,7 +571,8 @@ fn initialize() {
                     run_with_test_storage(FTPS_ADDR, true, None, None),
                     run_with_test_storage(IMPATIENT_ADDR, false, Some(1), Some(IMPATIENT_ACCEPT)),
                     run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
-                    run_pooled_with_test_storage(POOLED_ADDR),
+                    run_pooled_with_test_storage(POOLED_ADDR, POOLED_PASSIVE_PORTS),
+                    run_pooled_with_test_storage(POOLED_SINGLE_ADDR, POOLED_SINGLE_PASSIVE_PORT),
                     run_stalling_with_test_storage(STALLING_ADDR),
                     run_proxied_with_test_storage(PROXIED_ADDR),
                 );
@@ -1802,6 +1810,63 @@ async fn port_to_a_client_that_never_answers_gets_425_for_its_transfer() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
+/// How many of this host's sockets are connecting to `127.0.0.1:port` with their SYN not yet answered, as
+/// Linux lists them: the whole remote address in hex, its IPv4 address's bytes read in the host's byte
+/// order (`0100007F` on x86), and the state 02, SYN_SENT. Another process's socket connecting to the same
+/// port on another address is not counted.
+#[cfg(target_os = "linux")]
+fn connecting_to(port: u16) -> usize {
+    let host = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let remote = format!("{host:08X}:{port:04X}");
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let syn_sent = |line: &&str| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.get(2) == Some(&remote.as_str()) && fields.get(3) == Some(&"02")
+    };
+    table.lines().skip(1).filter(syn_sent).count()
+}
+
+/// Waits until `expected` sockets are connecting to `port`, as [`connecting_to`] counts them.
+#[cfg(target_os = "linux")]
+async fn until_connecting_to(port: u16, expected: usize) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while connecting_to(port) != expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} connections to {port}, not {expected}",
+            connecting_to(port)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// A session has at most one active-mode connection in flight. The PORT, PASV or EPSV that sets up the next
+// data connection, and the end of the session, end the one the last PORT was opening and close its socket.
+// Each PORT used to start a connection that ran until the passive accept timeout, so a client sending PORT
+// in a loop to a port of its own that drops the SYN had the server hold a socket for each, up to the file
+// descriptors the process may open. The server here waits 15 seconds, past the test's patience. Linux
+// only, for the full accept queue that drops the SYN and for the socket table.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_ends_the_connection_the_previous_one_was_opening() {
+    initialize();
+    let mut client = Client::login().await;
+    let (listener, _queued, port) = unanswering_listener().await;
+    let target = listener.local_addr().unwrap().port();
+
+    for _ in 0..3 {
+        client.command(&port, "200 PORT command successful").await;
+        until_connecting_to(target, 1).await;
+    }
+    client.pasv().await;
+    until_connecting_to(target, 0).await;
+
+    client.command(&port, "200 PORT command successful").await;
+    until_connecting_to(target, 1).await;
+    drop(client);
+    until_connecting_to(target, 0).await;
+}
+
 // A data connection the client refuses after PORT is given up as one that does not open in time: the PORT
 // is answered 200, as it is before the server connects, and the transfer command 425. RFC 959 lists no 425
 // among the replies to PORT, which got it. The refusal may land while the RETR is handled, and the 425 then
@@ -1850,6 +1915,21 @@ async fn port_to_another_host_is_refused_without_connecting() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(active_data).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// PORT naming a port below 1024 is refused with 500 (RFC 2577, section 3: the server would carry the bytes
+// the client chose to a privileged service on the client's side), and sets up no data connection: the
+// transfer command after it gets 425 at once. 1023 is the last port refused, 1024 and 1025 are accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn port_to_a_privileged_port_is_refused() {
+    initialize();
+    let mut client = Client::login().await;
+
+    client.command("PORT 127,0,0,1,0,25", "500 Illegal PORT command: privileged port").await;
+    client.command("PORT 127,0,0,1,3,255", "500 Illegal PORT command: privileged port").await;
+    client.command("RETR content.txt", "425 No data connection established").await;
+    client.command("PORT 127,0,0,1,4,0", "200 PORT command successful").await;
+    client.command("PORT 127,0,0,1,4,1", "200 PORT command successful").await;
 }
 
 // A dual-stack server sees an IPv4 client's control connection come from an IPv4-mapped IPv6 address. The
@@ -1910,6 +1990,49 @@ async fn a_pooled_passive_port_not_connected_to_in_time_gets_425() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// In pooled listener mode the switchboard hands a connection to a passive port to the session that reserved
+// it, found by the port and the client's address, which every client behind the same NAT shares. A PORT
+// after the PASV sets up the session's data connection elsewhere, and a connection to the passive port is
+// then closed rather than handed the transfer, which waits for the PORT's connection: here one that never
+// opens, so the transfer gets 425 once the wait runs out, and the next PORT carries a transfer. The
+// reservation used to be handed over without the data connection it was made for, and the connection to the
+// passive port got the file. Linux only, for the full accept queue that drops the SYN.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_passive_port_replaced_by_port_does_not_carry_its_transfer() {
+    initialize();
+    let mut client = Client::login_to(POOLED_ADDR).await;
+    let (_listener, _queued, stalled) = unanswering_listener().await;
+
+    let addr = client.pasv().await;
+    client.command(&stalled, "200 PORT command successful").await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    let neighbour = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(read_to_end(neighbour).await, "", "the connection to the replaced passive port is closed");
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+
+    let (active, port) = active_listener().await;
+    client.command(&port, "200 PORT command successful").await;
+    let data = accept(&active).await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(data).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A pooled PASV sets up its data connection before it reserves a port, so a PASV that cannot allocate one
+// gives that data connection up: the transfer command after it gets 425 at once. Kept, it would get 150 and
+// wait for a connection no port is reserved for, until the session ends. The server has a single passive
+// port, which the session's first PASV still holds when the second one asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_pasv_that_cannot_allocate_a_port_leaves_no_data_connection() {
+    initialize();
+    let mut client = Client::login_to(POOLED_SINGLE_ADDR).await;
+
+    client.pasv().await;
+    client.command("PASV", "425 Could not allocate passive port").await;
+    client.command("RETR content.txt", "425 No data connection established").await;
 }
 
 // ABOR read while the data connection's TLS handshake is in progress aborts the download before it

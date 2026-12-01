@@ -116,8 +116,8 @@ where
     // The storage backend call a download or a listing that ABOR aborted left running. The next transfer
     // waits for it, up to a grace, before calling the backend, and the control loop cancels it as it ends.
     pub(crate) aborted_calls: AbortedBackendCalls,
-    // The passive port the last PASV or EPSV opened in the legacy listener mode, closed when the next data
-    // connection is set up and as the control loop ends.
+    // The passive port the last PASV or EPSV opened in the legacy listener mode, or the connection the last
+    // PORT is opening, closed when the next data connection is set up and as the control loop ends.
     pub(crate) passive_listener: PassiveListener,
     // This may not be needed here...
     pub control_msg_tx: Option<Sender<ControlChanMsg>>,

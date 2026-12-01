@@ -32,6 +32,20 @@ impl From<&SocketAddrPair> for SwitchboardKey {
 
 type SessionHandle<S, U> = Weak<Mutex<Session<S, U>>>;
 
+/// A passive port reserved for a session, for the data connection of the id `data_conn`. A connection to
+/// the port is handed over with that id, so that the session closes it once it has set up another data
+/// connection, by `PORT` or after giving up on this one: the client's address alone, which the key holds,
+/// is shared by every client behind the same NAT.
+#[derive(Debug)]
+struct Reservation<S, U>
+where
+    S: StorageBackend<U>,
+    U: UserDetail,
+{
+    session: SessionHandle<S, U>,
+    data_conn: u64,
+}
+
 /// Connect clients to the right data channel
 #[derive(Debug)]
 pub(in crate::server) struct Switchboard<S, U>
@@ -39,7 +53,7 @@ where
     S: StorageBackend<U>,
     U: UserDetail,
 {
-    switchboard: Arc<DashMap<SwitchboardKey, SessionHandle<S, U>>>,
+    switchboard: Arc<DashMap<SwitchboardKey, Reservation<S, U>>>,
     port_range: RangeInclusive<u16>,
     logger: slog::Logger,
 }
@@ -75,8 +89,8 @@ where
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(60)) => {
                         slog::debug!(logger, "Scavenging switchboard");
-                        board.retain(|_, session| {
-                            let session_exists = session.upgrade().is_some();
+                        board.retain(|_, reservation| {
+                            let session_exists = reservation.session.upgrade().is_some();
                             if !session_exists {
                                 slog::info!(logger, "Scavenging zombie switchboard entry (session gone)");
                             }
@@ -92,12 +106,15 @@ where
         });
     }
 
-    pub async fn try_and_claim(&mut self, key: SwitchboardKey, session_arc: SharedSession<S, U>) -> Result<(), SwitchboardError> {
+    pub async fn try_and_claim(&mut self, key: SwitchboardKey, session_arc: SharedSession<S, U>, data_conn: u64) -> Result<(), SwitchboardError> {
         // Atomically insert the key and value into the switchboard hashmap
         match self.switchboard.entry(key) {
             Entry::Occupied(_) => Err(SwitchboardError::EntryNotAvailable),
             Entry::Vacant(entry) => {
-                entry.insert(Arc::downgrade(&session_arc));
+                entry.insert(Reservation {
+                    session: Arc::downgrade(&session_arc),
+                    data_conn,
+                });
                 Ok(())
             }
         }
@@ -115,18 +132,24 @@ where
         }
     }
 
+    /// The session that reserved the port `connection` was made to, and the id of the data connection it
+    /// reserved the port for.
     #[tracing_attributes::instrument]
-    pub async fn get_session_by_connection_pair(&mut self, connection: &SocketAddrPair) -> Option<SharedSession<S, U>> {
+    pub async fn get_session_by_connection_pair(&mut self, connection: &SocketAddrPair) -> Option<(SharedSession<S, U>, u64)> {
         let key: SwitchboardKey = connection.into();
 
-        self.switchboard.get(&key).and_then(|entry| entry.value().upgrade())
+        self.switchboard.get(&key).and_then(|entry| {
+            let reservation = entry.value();
+            reservation.session.upgrade().map(|session| (session, reservation.data_conn))
+        })
     }
 
     /// Find the next available port within the specified range (inclusive of the upper limit).
-    /// The reserved port is associated with the source ip of the client and the associated session, using a hashmap
+    /// The reserved port is associated with the source ip of the client and the associated session, using a hashmap,
+    /// for the session's data connection `data_conn`.
     ///
     //#[tracing_attributes::instrument]
-    pub async fn reserve(&mut self, session_arc: SharedSession<S, U>) -> Result<u16, SwitchboardError> {
+    pub async fn reserve(&mut self, session_arc: SharedSession<S, U>, data_conn: u64) -> Result<u16, SwitchboardError> {
         let randomized_initial_port = {
             let mut data = [0; 4];
             getrandom::fill(&mut data).expect("Error generating random free port to reserve");
@@ -148,7 +171,7 @@ where
             slog::debug!(self.logger, "Trying if port {} is available", port);
             let key = SwitchboardKey::new(control_ip, port);
 
-            match &self.try_and_claim(key.clone(), session_arc.clone()).await {
+            match &self.try_and_claim(key.clone(), session_arc.clone(), data_conn).await {
                 Ok(_) => {
                     // Remove and disassociate existing passive channels
                     let mut session = session_arc.lock().await;

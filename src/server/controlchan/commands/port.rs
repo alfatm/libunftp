@@ -95,6 +95,15 @@ where
             return Ok(Reply::new(ReplyCode::CommandSyntaxError, "Illegal PORT command: not the client's address"));
         }
 
+        // A data connection to a port below 1024 lets the client send a privileged service on its own
+        // address, or one its NAT forwards there, the bytes of a file it uploaded: the bounce attack aimed
+        // at the client's side (RFC 2577, section 3, recommends refusing such a port). 500 for the same
+        // reasons as above, as vsftpd and ProFTPD answer it.
+        if addr.port() < 1024 {
+            slog::warn!(logger, "Refusing PORT to {}, a privileged port", addr);
+            return Ok(Reply::new(ReplyCode::CommandSyntaxError, "Illegal PORT command: privileged port"));
+        }
+
         // The connection is made in a task of its own, as a passive port's is accepted: a client whose
         // firewall drops the server's SYN would otherwise hold the control loop, which runs this handler,
         // for as long as the system retries it, minutes on Linux. It is bounded by the passive accept
@@ -103,9 +112,22 @@ where
         // 425, the replies RFC 959 (section 5.4) lists after the 150, and one sent after it gets 425 at
         // once. 425 is no reply to PORT itself in RFC 959, and vsftpd and ProFTPD too connect only after
         // they answer it.
+        //
+        // The session holds the task in its passive listener's slot, so that the PASV, EPSV or PORT that
+        // sets up the next data connection, or the end of the session, ends it and closes its socket: a
+        // client sending PORT in a loop to a port of its own that drops the SYN would otherwise have the
+        // server hold a socket for each until its wait ran out. A transfer command waiting for the
+        // connection so ended gets its 425 from the command that replaced it.
         let data_conn = passive_common::setup_inter_loop_comms(session.clone(), tx).await;
-        tokio::spawn(async move {
+        let connecting = {
+            let session = session.lock().await;
+            session.passive_listener.connect(data_conn);
+            session.passive_listener.clone()
+        };
+        let own_slot = connecting.clone();
+        let task = tokio::spawn(async move {
             let connected = tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await;
+            own_slot.close_own(data_conn);
             let failed = match connected {
                 Ok(Ok(stream)) => return datachan::spawn_processing(logger, session, stream, Some(data_conn)).await,
                 Ok(Err(err)) => err,
@@ -114,6 +136,7 @@ where
             slog::warn!(logger, "Could not connect to client {} for active mode: {}", addr, failed);
             datachan::give_up_data_connection(&logger, &mut *session.lock().await, Some(data_conn));
         });
+        connecting.waited_on_by(data_conn, task.abort_handle());
 
         Ok(Reply::new(ReplyCode::CommandOkay, "PORT command successful"))
     }

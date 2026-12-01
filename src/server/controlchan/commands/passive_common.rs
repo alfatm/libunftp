@@ -31,24 +31,28 @@ use tokio::task::AbortHandle;
 
 const BIND_RETRIES: u8 = 10;
 
-/// The port a session's last `PASV` or `EPSV` listens on in the legacy listener mode, shared by the
-/// session, the task that waits for the client on it, and the control loop, which closes it as it ends.
+/// The port a session's last `PASV` or `EPSV` listens on in the legacy listener mode, or the connection its
+/// last `PORT` is opening to the client, shared by the session, the task that waits for the client, and
+/// the control loop, which closes it as it ends.
 ///
 /// A session holds at most one: the `PASV`, `EPSV` or `PORT` that sets up the next data connection closes
 /// it, as does the end of the session. A `PASV` or `EPSV` closes it before it binds the next port, so that
 /// a range of a single port serves each of a session's `PASV` in turn. Closing drops the listener at once,
 /// under the slot's lock, so that the port is closed before the client is told of the next one or reads
-/// the end of its control connection, and ends the task that waits on it. Without this, every port a
-/// session replaced stayed bound until its wait ran out, and a client sending `PASV` in a loop kept the
-/// whole range bound.
+/// the end of its control connection, and ends the task that waits on it, or the one still connecting to
+/// the client. Without this, every port a session replaced stayed bound until its wait ran out, and a
+/// client sending `PASV` in a loop kept the whole range bound; a client sending `PORT` in a loop to a port
+/// of its own that drops the server's SYN had the server hold a socket for each until its wait ran out, as
+/// many as the process may open.
 #[derive(Clone, Default)]
 pub(crate) struct PassiveListener(Arc<std::sync::Mutex<Option<Listening>>>);
 
 struct Listening {
     // The id of the data connection the listener was opened for.
     data_conn: u64,
-    listener: TcpListener,
-    // The task waiting for the client on the listener, once spawned.
+    // None for a `PORT`, whose task connects to the client rather than waits on a port.
+    listener: Option<TcpListener>,
+    // The task waiting for the client on the listener, or connecting to it, once spawned.
     task: Option<AbortHandle>,
 }
 
@@ -83,6 +87,17 @@ impl PassiveListener {
 
     /// Holds `listener`, opened for the data connection `data_conn`, in place of the one held before.
     fn open(&self, data_conn: u64, listener: TcpListener) {
+        self.hold(data_conn, Some(listener));
+    }
+
+    /// Holds the place of the connection a `PORT` opens to the client for the data connection `data_conn`,
+    /// in place of the listener or connection held before, so that the next data connection or the end of
+    /// the session ends the task opening it, once that task is recorded with [`Self::waited_on_by`].
+    pub(crate) fn connect(&self, data_conn: u64) {
+        self.hold(data_conn, None);
+    }
+
+    fn hold(&self, data_conn: u64, listener: Option<TcpListener>) {
         let replaced = self.lock().replace(Listening {
             data_conn,
             listener,
@@ -91,9 +106,9 @@ impl PassiveListener {
         Self::end(replaced);
     }
 
-    /// Records `task` as the one waiting on the listener of `data_conn`, unless that listener has been
-    /// closed since, in which case the task finds it closed and ends by itself.
-    fn waited_on_by(&self, data_conn: u64, task: AbortHandle) {
+    /// Records `task` as the one waiting on the listener of `data_conn`, or connecting for it, unless that
+    /// has been closed since, in which case the task finds it closed, or has ended, by itself.
+    pub(crate) fn waited_on_by(&self, data_conn: u64, task: AbortHandle) {
         let mut held = self.lock();
         if let Some(listening) = held.as_mut().filter(|listening| listening.data_conn == data_conn) {
             listening.task = Some(task);
@@ -105,18 +120,23 @@ impl PassiveListener {
     async fn accept(&self, data_conn: u64) -> Option<io::Result<TcpStream>> {
         std::future::poll_fn(|cx| {
             let mut held = self.lock();
-            let Some(listening) = held.as_ref().filter(|listening| listening.data_conn == data_conn) else {
+            let listener = held
+                .as_ref()
+                .filter(|listening| listening.data_conn == data_conn)
+                .and_then(|listening| listening.listener.as_ref());
+            let Some(listener) = listener else {
                 return Poll::Ready(None);
             };
-            let accepted = ready!(listening.listener.poll_accept(cx));
+            let accepted = ready!(listener.poll_accept(cx));
             *held = None;
             Poll::Ready(Some(accepted.map(|(socket, _)| socket)))
         })
         .await
     }
 
-    /// Closes the listener of `data_conn` from the task waiting on it, unless it has been replaced.
-    fn close_own(&self, data_conn: u64) {
+    /// Closes the listener of `data_conn` from the task waiting on it, or forgets the connection the task
+    /// was opening once it is open or given up, unless it has been replaced.
+    pub(crate) fn close_own(&self, data_conn: u64) {
         let mut held = self.lock();
         if held.as_ref().is_some_and(|listening| listening.data_conn == data_conn) {
             *held = None;
@@ -318,44 +338,53 @@ where
     S: StorageBackend<U> + 'static,
     S::Metadata: Metadata,
 {
+    // The data connection is set up first, and the switchboard reserves the port for its id: a connection
+    // to a port is handed over with the id it was reserved for, and the session closes one whose data
+    // connection it has replaced since, by PORT or by this PASV, or given up on. The port's key is only the
+    // client's address, which every client behind the same NAT shares, and a reservation outlives the data
+    // connection it was made for until the session's next PASV or its end. The client learns of the new
+    // port only from this reply.
+    let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone()).await;
     let (oneshot_tx, oneshot_rx) = oneshot::channel::<Result<Reply, PortAllocationError>>();
-
-    tx.send(SwitchboardMessage::AssignDataPortCommand(args.session.clone(), oneshot_tx))
-        .await
-        .map_err(|_| ControlChanErrorKind::InternalServerError)?;
-
-    match oneshot_rx.await {
-        Ok(Ok(reply)) => {
-            // Set up only now that the switchboard has moved the session to its new port, so that a
-            // connection the client opens late to the old one, which the switchboard dispatches until
-            // then, does not take the new data connection's place. The client learns of the new port
-            // only from this reply.
-            if reply.is_positive() {
-                let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan).await;
-                let (accept_timeout, told) = {
-                    let mut session = args.session.lock().await;
-                    (session.data_timeouts.passive_accept, session.when_reply_written())
-                };
-                // The switchboard hands the connection over when the client opens it; this only gives
-                // up on it once the wait runs out, as the legacy mode's listener does. It does not keep
-                // the session alive.
-                let (session, logger) = (Arc::downgrade(&args.session), args.logger);
-                tokio::spawn(async move {
-                    wait_from_reply(told, accept_timeout).await;
-                    let Some(session) = session.upgrade() else {
-                        return;
-                    };
-                    let gave_up = datachan::give_up_data_connection(&logger, &mut *session.lock().await, Some(data_conn));
-                    if gave_up {
-                        slog::warn!(logger, "Client did not connect to data port in time");
-                    }
-                });
-            }
-            Ok(reply)
+    let sent = tx
+        .send(SwitchboardMessage::AssignDataPortCommand(args.session.clone(), data_conn, oneshot_tx))
+        .await;
+    let allocated = match sent {
+        Ok(()) => oneshot_rx.await,
+        Err(_) => {
+            datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
+            return Err(ControlChanErrorKind::InternalServerError.into());
         }
-        Ok(Err(_)) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Could not allocate passive port")),
-        Err(_) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Internal error: Channel closed")),
+    };
+    let reply = match allocated {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(_)) => Reply::new(ReplyCode::CantOpenDataConnection, "Could not allocate passive port"),
+        Err(_) => Reply::new(ReplyCode::CantOpenDataConnection, "Internal error: Channel closed"),
+    };
+    if !reply.is_positive() {
+        // No port waits for the data connection, so a transfer command sent next gets 425 at once.
+        datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
+        return Ok(reply);
     }
+
+    let (accept_timeout, told) = {
+        let mut session = args.session.lock().await;
+        (session.data_timeouts.passive_accept, session.when_reply_written())
+    };
+    // The switchboard hands the connection over when the client opens it; this only gives up on it once
+    // the wait runs out, as the legacy mode's listener does. It does not keep the session alive.
+    let (session, logger) = (Arc::downgrade(&args.session), args.logger);
+    tokio::spawn(async move {
+        wait_from_reply(told, accept_timeout).await;
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        let gave_up = datachan::give_up_data_connection(&logger, &mut *session.lock().await, Some(data_conn));
+        if gave_up {
+            slog::warn!(logger, "Client did not connect to data port in time");
+        }
+    });
+    Ok(reply)
 }
 
 #[cfg(test)]

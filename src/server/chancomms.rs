@@ -249,8 +249,8 @@ where
     Storage: StorageBackend<User>,
     User: UserDetail,
 {
-    /// Command to assign a data port to a session
-    AssignDataPortCommand(SharedSession<Storage, User>, oneshot::Sender<Result<Reply, PortAllocationError>>),
+    /// Command to assign a data port to a session, for its data connection of the given id
+    AssignDataPortCommand(SharedSession<Storage, User>, u64, oneshot::Sender<Result<Reply, PortAllocationError>>),
     /// Command to clean up an active data channel (used when exiting the control loop)
     CloseDataPortCommand(SharedSession<Storage, User>),
 }
