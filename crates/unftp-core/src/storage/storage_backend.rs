@@ -379,7 +379,8 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// `STOR` resume, or discard it. After `ABOR` every later read fails the same way, and the server
     /// answers the upload with `426` whatever `put` returns. `ABOR` reaches the upload only through
     /// `input`, so one that arrives after `input` has reached EOF finds the upload finished, and the
-    /// server answers it by what `put` returns.
+    /// server answers it by what `put` returns: a read after EOF returns EOF again, whatever arrived
+    /// in between, a stall included.
     ///
     /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte was read from
     /// `input` for the server's data stall timeout, and the server has closed the data connection.

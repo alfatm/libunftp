@@ -2,6 +2,9 @@
 
 ### Unreleased
 
+- libunftp: Keep an upload finished once its reader has returned EOF. A backend that read again after EOF, as a
+  framing layer or a `read_to_end` after a `read_exact` does, got `ConnectionAborted` when `ABOR` or a data stall
+  came in between, and the whole upload was answered `426` as if cut short. Such a read now returns EOF again.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's
