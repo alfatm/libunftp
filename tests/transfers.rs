@@ -55,6 +55,11 @@ const HASTE: Duration = Duration::from_millis(500);
 const POOLED_ADDR: &str = "127.0.0.1:2163";
 const POOLED_PASSIVE_PORTS: std::ops::RangeInclusive<u16> = 2180..=2182;
 
+/// The server at [`POOLED_ADDR`] with a single passive port, which a session's own reservation holds, so
+/// that its next `PASV` cannot allocate one.
+const POOLED_SINGLE_ADDR: &str = "127.0.0.1:2183";
+const POOLED_SINGLE_PASSIVE_PORT: std::ops::RangeInclusive<u16> = 2184..=2184;
+
 /// The FTPS server, cutting short a transfer once no byte has moved on its data connection for [`STALL`].
 const STALLING_ADDR: &str = "127.0.0.1:2172";
 /// Long enough that a test pausing a tenth of it between bytes keeps a wide margin on a loaded machine.
@@ -518,12 +523,12 @@ async fn run_with_test_storage(addr: &'static str, ftps: bool, idle_session_time
     server.listen(addr).await.unwrap();
 }
 
-async fn run_pooled_with_test_storage(addr: &'static str) {
+async fn run_pooled_with_test_storage(addr: &'static str, passive_ports: std::ops::RangeInclusive<u16>) {
     let server = ServerBuilder::new(Box::new(|| TestStorage))
         .authenticator(Arc::new(TestAuthenticator {}))
         .greeting("Welcome test")
         .active_passive_mode(ActivePassiveMode::ActiveAndPassive)
-        .passive_ports(POOLED_PASSIVE_PORTS)
+        .passive_ports(passive_ports)
         .pooled_listener_mode()
         .passive_accept_timeout(HASTE)
         .build()
@@ -566,7 +571,8 @@ fn initialize() {
                     run_with_test_storage(FTPS_ADDR, true, None, None),
                     run_with_test_storage(IMPATIENT_ADDR, false, Some(1), Some(IMPATIENT_ACCEPT)),
                     run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
-                    run_pooled_with_test_storage(POOLED_ADDR),
+                    run_pooled_with_test_storage(POOLED_ADDR, POOLED_PASSIVE_PORTS),
+                    run_pooled_with_test_storage(POOLED_SINGLE_ADDR, POOLED_SINGLE_PASSIVE_PORT),
                     run_stalling_with_test_storage(STALLING_ADDR),
                     run_proxied_with_test_storage(PROXIED_ADDR),
                 );
@@ -2012,6 +2018,20 @@ async fn a_pooled_passive_port_replaced_by_port_does_not_carry_its_transfer() {
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(data).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A pooled PASV sets up its data connection before it reserves a port, so a PASV that cannot allocate one
+// gives that data connection up: the transfer command after it gets 425 at once. Kept, it would get 150 and
+// wait for a connection no port is reserved for, until the session ends. The server has a single passive
+// port, which the session's first PASV still holds when the second one asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_pasv_that_cannot_allocate_a_port_leaves_no_data_connection() {
+    initialize();
+    let mut client = Client::login_to(POOLED_SINGLE_ADDR).await;
+
+    client.pasv().await;
+    client.command("PASV", "425 Could not allocate passive port").await;
+    client.command("RETR content.txt", "425 No data connection established").await;
 }
 
 // ABOR read while the data connection's TLS handshake is in progress aborts the download before it
