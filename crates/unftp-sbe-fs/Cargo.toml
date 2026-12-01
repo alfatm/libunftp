@@ -22,6 +22,7 @@ readme = "README.md"
 async-trait.workspace = true
 cfg-if = "1.0"
 cap-std = "4.0"
+cap-fs-ext = { version = "4.0", default-features = false }
 futures.workspace = true
 lazy_static.workspace = true
 unftp-core.workspace = true

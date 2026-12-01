@@ -25,6 +25,24 @@
 - libunftp: Refuse `PORT` to a port below 1024 with `500`, as RFC 2577 (section 3) recommends and vsftpd and ProFTPD
   do. With active mode on, a client could have the server send the bytes of a file it chose to a privileged service
   on the client's address, or one its NAT forwards there.
+- unftp-sbe-fs: Refuse a write at an offset through a symbolic link in the open itself, which no longer follows a
+  link in the path's last component. The check was a look at the path before an open that followed links, so a
+  link swapped in between had the write land in its target at the offset taken from another file's length. The
+  refusal is still `550` "Cannot write at an offset through a symbolic link", a link in a directory above is still
+  followed, and a write from offset 0 through a link still writes its target. Adds a dependency on `cap-fs-ext`.
+- unftp-sbe-fs: Refuse a write at an offset past the file's end, or into a file that is not there, with `550`
+  "Cannot write past the end of the file" (or the missing file's `550`), and leave the file as it was. `APPE`
+  writes at the length it read before the transfer, so a file cut short or removed meanwhile by another session was
+  padded with zeros up to that length, or created afresh full of zeros, before the appended bytes; a `REST` past the
+  end followed by `STOR` grew the file to the `REST` offset the same way, so `REST 1000000000` made a 1 GB sparse
+  file. RFC 3659 answers a `REST` past the end with `554`, which no storage error kind maps to yet.
+- unftp-sbe-gcs: Refuse a path that is not valid UTF-8 with `553` "file name not allowed" rather than `550` "file
+  not available": GCS object names are UTF-8, so such a name is refused as a name, not answered as a missing object.
+- unftp-sbe-gcs: Report a failure to get an access token, by service account key or by Workload Identity, as
+  `450` when the token endpoint cannot be reached and `451` otherwise, never as `550` "file not available". `APPE`
+  takes that reply from `metadata` for a missing object and uploads from offset 0, so a token fetch that failed
+  there and worked for the upload replaced the object with the appended bytes alone. Only a `404` from GCS for the
+  object now reads as a missing file.
 - libunftp: With FTPS required on the data channel, refuse `EPSV` and `PORT` without `PROT P` with `534`, as `PASV`
   was, and refuse `RETR`, `STOR`, `STOU`, `APPE`, `LIST`, `NLST` and `MLSD` whenever `PROT P` is not in force, with
   `521` "data connection cannot be opened with this PROT setting" (RFC 4217, section 10.2), the new
