@@ -9,8 +9,10 @@
   `CCC` is on the control channel. A client could move data in the clear through `EPSV` or `PORT`, or with `PROT C`
   sent between `PASV` and opening the data connection. This holds for every user with `FtpsRequired::All`, and for
   every user but `anonymous` with `FtpsRequired::Accounts`, which before checked only `PASV`, and let it through on a
-  TLS control channel without `PROT P`. A transfer command so refused ends a `REST` offset, as an accepted one does,
-  rather than leave it to the next transfer.
+  TLS control channel without `PROT P`. `Accounts` now looks only at `PROT P`: a user on a plain control channel who
+  sends `PROT P` (accepted whenever TLS is configured) is let through, where before it was refused. A transfer command
+  so refused ends a `REST` offset, as an accepted `RETR`, `STOR`, `STOU` or `APPE` does, rather than leave it to the
+  next transfer.
 - libunftp: Run a transfer in the working directory and under the protection level in force when its command was
   given. A client that opened the data connection and then sent `CWD` or `PROT` had its transfer read or write in the
   directory, and with the protection, in force when the data connection opened.

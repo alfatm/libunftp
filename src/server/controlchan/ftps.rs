@@ -140,8 +140,9 @@ where
         }
         if matches!(event, Event::Command(ref command) if transfers(command)) {
             // A REST offset applies to the transfer command right after it (RFC 959, section 4.1.3), and an
-            // accepted one consumes it whether or not the transfer starts. A refused one consumes it too, or
-            // the client's next transfer would start at an offset given for another.
+            // accepted RETR, STOR, STOU or APPE consumes it whether or not the transfer starts. A refused
+            // transfer command consumes it too, or the client's next transfer would start at an offset given
+            // for another.
             self.session.lock().await.start_pos = 0;
             // RFC 4217, section 10.2: the transfer commands "may be rejected before any 1xx message due to
             // an incorrect PROT setting. [...] The reply to indicate that the PROT setting is incorrect is
