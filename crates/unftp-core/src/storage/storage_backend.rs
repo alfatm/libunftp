@@ -383,8 +383,13 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     ///
     /// After `ABOR` or a stall, the server waits for `put` to return for 5 seconds at most. A call
     /// still running then is cancelled (its future dropped), and the upload is answered `426` once it
-    /// is: the client is told the upload failed, so it must not land afterwards. A backend that
-    /// finishes the write from a task or thread of its own stops it when the future is dropped.
+    /// is. Dropping the future recalls only the work done inside it: a write already handed to a
+    /// blocking thread or a remote store can still land after the client has been told the upload
+    /// failed, and may by then overwrite a file the client deleted or replaced. A backend that must
+    /// never let that happen stages the upload apart from its target and publishes it with one final,
+    /// atomic step (a rename, a commit) taken inside the future, and stops any task or thread of its
+    /// own when the future is dropped. A call cancelled while it writes in place leaves under the
+    /// target whatever it had written.
     ///
     /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte was read from
     /// `input` for the server's data stall timeout, and the server has closed the data connection.

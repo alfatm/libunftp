@@ -8,10 +8,11 @@
   without bound; now the cap on held commands stops reading the control connection.
 - libunftp: Wait for a backend's `put` after `ABOR` or a data stall cut the upload short only for the grace an aborted
   download gets (5 seconds), then cancel the call (drop its future) and, once it is dropped, answer the upload with
-  `426` and the `ABOR` with `226`. An upload answered `426` so never lands afterwards, after the client has deleted
-  or replaced the file. A `put` that never returned held the session forever, with the `ABOR` unanswered and the
-  idle timeout off. `APPE`'s size lookup runs under `ABOR` and the stall timeout
-  too, so an `ABOR` sent during it is answered at once.
+  `426` and the `ABOR` with `226`. The server stops waiting then; what the backend does inside the dropped future
+  is recalled with it, but a write it already handed to a thread or a remote store may still land, so the `put`
+  documentation now tells a backend to stage an upload and publish it in one atomic step. A `put` that never
+  returned held the session forever, with the `ABOR` unanswered and the idle timeout off. `APPE`'s size lookup runs
+  under `ABOR` and the stall timeout too, so an `ABOR` sent during it is answered at once.
 - libunftp: End a session's transfer whenever its control connection ends, not only on `QUIT`: on the client's
   close, the idle timeout, a closing error, a failed handler or the server's shutdown, a transfer command still
   waiting for its data connection is cancelled and a transfer in progress is aborted, as RFC 959 has an unexpected
