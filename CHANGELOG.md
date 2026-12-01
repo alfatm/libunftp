@@ -2,6 +2,9 @@
 
 ### Unreleased
 
+- libunftp: End a `REST` offset with `LIST`, `NLST` and `MLSD` too, as `RETR`, `STOR`, `STOU` and `APPE` end it,
+  whether or not the listing starts. A `REST` applies to the transfer command right after it (RFC 959, section
+  4.1.3), but only the file transfers cleared it, so `REST 100`, `LIST`, `RETR f` started the download at byte 100.
 - libunftp: Send a control character in a reply line's text as U+FFFD, in every reply, single-line or multi-line. A
   file name with a CR or LF in it (Linux allows `a\r\n200 ok`) listed by `STAT <path>` ended the reply line early,
   and the rest passed for a reply of its own, which the client matched to its next command. The same holds for a
@@ -16,8 +19,7 @@
   every user but `anonymous` with `FtpsRequired::Accounts`, which before checked only `PASV`, and let it through on a
   TLS control channel without `PROT P`. `Accounts` now looks only at `PROT P`: a user on a plain control channel who
   sends `PROT P` (accepted whenever TLS is configured) is let through, where before it was refused. A transfer command
-  so refused ends a `REST` offset, as an accepted `RETR`, `STOR`, `STOU` or `APPE` does, rather than leave it to the
-  next transfer.
+  so refused ends a `REST` offset, as an accepted one does, rather than leave it to the next transfer.
 - libunftp: Run a transfer in the working directory and under the protection level in force when its command was
   given. A client that opened the data connection and then sent `CWD` or `PROT` had its transfer read or write in the
   directory, and with the protection, in force when the data connection opened.

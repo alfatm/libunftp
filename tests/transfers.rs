@@ -739,6 +739,29 @@ async fn rest_offset_is_consumed_by_a_failed_transfer() {
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
+// A listing is a transfer command too: the REST before it ends with it, though a listing is sent whole,
+// and the file transfer after it starts at offset 0.
+#[tokio::test(flavor = "current_thread")]
+async fn rest_offset_is_consumed_by_a_listing() {
+    initialize();
+    let mut client = Client::login().await;
+
+    for listing in ["LIST", "NLST", "MLSD"] {
+        let addr = client.pasv().await;
+        client.command("REST 5", "350 Restarting at 5. Now send STORE or RETRIEVE.").await;
+        client.command(listing, "150 Sending directory list").await;
+        read_to_end(tcp_pasv_connect(addr).await.unwrap()).await;
+        let done = client.reply().await;
+        assert!(done.starts_with("226 "), "unexpected reply to {listing}: {done:?}");
+
+        let addr = client.pasv().await;
+        client.command("RETR content.txt", "150 Sending data").await;
+        let content = read_to_end(tcp_pasv_connect(addr).await.unwrap()).await;
+        assert_eq!(content, CONTENT, "RETR after REST and {listing} must start at offset 0");
+        assert_eq!(client.reply().await, "226 Successfully sent");
+    }
+}
+
 // A REST that follows a transfer command belongs to the next transfer, even when the data connection of
 // the first one opens only after the REST.
 #[tokio::test(flavor = "current_thread")]

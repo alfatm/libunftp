@@ -31,6 +31,11 @@ where
     #[tracing_attributes::instrument]
     async fn handle(&self, args: CommandContext<Storage, User>) -> Result<Reply, ControlChanError> {
         let mut session = args.session.lock().await;
+        // A REST offset applies to the transfer command right after it (RFC 959, section 4.1.3): "This command
+        // shall be immediately followed by the appropriate FTP service command which shall cause file transfer
+        // to resume." MLSD sends a listing whole, so the offset has no effect, but MLSD consumes it, as every
+        // transfer command does whether or not it starts, rather than leave it to the next RETR or STOR.
+        session.start_pos = 0;
         let (cmd, path_opt): (DataChanCmd, Option<String>) = match args.parsed_command.clone() {
             Command::Mlsd { path } => {
                 let path_clone = path.clone();
