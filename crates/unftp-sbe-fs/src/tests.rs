@@ -373,3 +373,28 @@ fn fs_put_resuming_past_the_end_writes_nothing() {
     rt.block_on(fs.put(&user, b"XY".as_ref(), "/data.bin", 5)).unwrap();
     assert_eq!(std::fs::read_to_string(root.path().join("data.bin")).unwrap(), "01234XY");
 }
+
+// The open of a write at an offset refuses a symbolic link in the last component by itself, so a link
+// swapped in after any earlier look at the path is refused too. The swap cannot be timed in a test, so this
+// asks the open alone, with no look at the path before it. A link in a directory above is followed, and a
+// write from the start opens the link's target.
+#[cfg(unix)]
+#[test]
+fn fs_the_open_of_a_write_at_an_offset_refuses_a_symlink() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("dir")).unwrap();
+    std::fs::write(root.path().join("dir/target.txt"), "0123456789").unwrap();
+    std::os::unix::fs::symlink("target.txt", root.path().join("dir/link.txt")).unwrap();
+    std::os::unix::fs::symlink("dir", root.path().join("dir_link")).unwrap();
+    let root_fd = Arc::new(cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap());
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+
+    let through_link = rt.block_on(cap_fs::open_with(root_fd.clone(), "dir/link.txt", write_options(4)));
+    assert!(through_link.is_err(), "a write at an offset opened a symbolic link");
+
+    rt.block_on(cap_fs::open_with(root_fd.clone(), "dir/target.txt", write_options(4))).unwrap();
+    rt.block_on(cap_fs::open_with(root_fd.clone(), "dir_link/target.txt", write_options(4)))
+        .unwrap();
+    rt.block_on(cap_fs::open_with(root_fd, "dir/link.txt", write_options(0))).unwrap();
+    assert_eq!(std::fs::read_to_string(root.path().join("dir/target.txt")).unwrap(), "0123456789");
+}

@@ -23,6 +23,7 @@
 mod cap_fs;
 
 use async_trait::async_trait;
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cfg_if::cfg_if;
 use futures::{future::TryFutureExt, stream::TryStreamExt};
 use lazy_static::lazy_static;
@@ -88,6 +89,38 @@ fn stat_failure(err: io::Error) -> Error {
         _ => ErrorKind::LocalError,
     };
     Error::new(kind, err)
+}
+
+/// The options `put` opens its file with for a write at `start_pos`.
+///
+/// A write at an offset continues the file that is there and never reaches past its end, so it does not
+/// create one: the gap would be filled with zeros. APPE's offset is the length read before the transfer,
+/// so the file may since have been cut short or removed; REST may name any offset at all.
+///
+/// Nor does it follow a symbolic link in the last component. `metadata`, and so SIZE and APPE, report a
+/// link's own length, while a write through the link lands in its target: an offset taken from that length
+/// would cut the target short. The open itself refuses the link, so one swapped in after any earlier look
+/// is refused too. A write from offset 0 through a link writes its target, as STOR always has.
+fn write_options(start_pos: u64) -> cap_std::fs::OpenOptions {
+    let mut oo = cap_std::fs::OpenOptions::new();
+    oo.write(true).create(start_pos == 0);
+    if start_pos > 0 {
+        oo.follow(FollowSymlinks::No);
+    }
+    oo
+}
+
+/// The storage error for a failed open in `put`. The open of a write at an offset refuses a symbolic link
+/// with an error std gives no stable kind for (ELOOP on Unix), so a look at the path afterwards picks the
+/// words for that refusal. The look only words it: the open has already refused, whatever the look finds.
+async fn write_open_failure(root: Arc<cap_std::fs::Dir>, path: &Path, start_pos: u64, err: io::Error) -> Error {
+    if start_pos > 0 {
+        let looked = cap_fs::symlink_metadata(root, path).await;
+        if matches!(&looked, Ok(meta) if meta.is_symlink()) {
+            return Error::new(ErrorKind::PermissionDenied, err).with_reply_text("Cannot write at an offset through a symbolic link");
+        }
+    }
+    Error::from(err)
 }
 
 impl Filesystem {
@@ -187,21 +220,11 @@ impl<User: UserDetail> StorageBackend<User> for Filesystem {
         // TODO: Add permission checks
 
         let path = strip_prefixes(path.as_ref());
-        if start_pos > 0 {
-            // `metadata`, and so SIZE and APPE, report a symbolic link's own length, while the open below
-            // follows the link: an offset taken from that length would cut the target file short. A failed
-            // look is left to the open, which meets the same path.
-            let existing = cap_fs::symlink_metadata(self.root_fd.clone(), path).await;
-            if matches!(&existing, Ok(meta) if meta.is_symlink()) {
-                return Err(Error::from(ErrorKind::PermissionDenied).with_reply_text("Cannot write at an offset through a symbolic link"));
-            }
-        }
-        // A write at an offset continues the file that is there and never reaches past its end: the gap
-        // would be filled with zeros. APPE's offset is the length read before the transfer, so the file may
-        // since have been cut short or removed; REST may name any offset at all.
-        let mut oo = cap_std::fs::OpenOptions::new();
-        oo.write(true).create(start_pos == 0);
-        let file = cap_fs::open_with(self.root_fd.clone(), path, oo).await?;
+        let opened = cap_fs::open_with(self.root_fd.clone(), path, write_options(start_pos)).await;
+        let file = match opened {
+            Ok(file) => file,
+            Err(err) => return Err(write_open_failure(self.root_fd.clone(), path, start_pos, err).await),
+        };
         let mut file = tokio::fs::File::from_std(file.into_std());
         if start_pos > 0 {
             let len = file.metadata().await?.len();
