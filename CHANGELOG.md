@@ -2,6 +2,11 @@
 
 ### Unreleased
 
+- libunftp: In pooled listener mode, hand a connection to a passive port over only to the data connection the port
+  was reserved for. A reservation outlived its data connection until the session's next `PASV`, so after `PASV` and
+  then `PORT`, a connection to the passive port from the client's address, which any client behind the same NAT
+  shares, took the transfer meant for the `PORT`'s connection. Such a connection is now closed. A `PASV` that cannot
+  allocate a port now also ends the data connection set up before it, as in the default listener mode.
 - libunftp: Keep at most one active-mode connection in flight per session. The `PORT`, `PASV` or `EPSV` that sets up
   the next data connection, and the end of the session, now end the connection the last `PORT` was opening and close
   its socket; a transfer command waiting for it gets `425`, once. Each `PORT` used to start a connection that ran

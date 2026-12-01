@@ -338,44 +338,53 @@ where
     S: StorageBackend<U> + 'static,
     S::Metadata: Metadata,
 {
+    // The data connection is set up first, and the switchboard reserves the port for its id: a connection
+    // to a port is handed over with the id it was reserved for, and the session closes one whose data
+    // connection it has replaced since, by PORT or by this PASV, or given up on. The port's key is only the
+    // client's address, which every client behind the same NAT shares, and a reservation outlives the data
+    // connection it was made for until the session's next PASV or its end. The client learns of the new
+    // port only from this reply.
+    let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan.clone()).await;
     let (oneshot_tx, oneshot_rx) = oneshot::channel::<Result<Reply, PortAllocationError>>();
-
-    tx.send(SwitchboardMessage::AssignDataPortCommand(args.session.clone(), oneshot_tx))
-        .await
-        .map_err(|_| ControlChanErrorKind::InternalServerError)?;
-
-    match oneshot_rx.await {
-        Ok(Ok(reply)) => {
-            // Set up only now that the switchboard has moved the session to its new port, so that a
-            // connection the client opens late to the old one, which the switchboard dispatches until
-            // then, does not take the new data connection's place. The client learns of the new port
-            // only from this reply.
-            if reply.is_positive() {
-                let data_conn = setup_inter_loop_comms(args.session.clone(), args.tx_control_chan).await;
-                let (accept_timeout, told) = {
-                    let mut session = args.session.lock().await;
-                    (session.data_timeouts.passive_accept, session.when_reply_written())
-                };
-                // The switchboard hands the connection over when the client opens it; this only gives
-                // up on it once the wait runs out, as the legacy mode's listener does. It does not keep
-                // the session alive.
-                let (session, logger) = (Arc::downgrade(&args.session), args.logger);
-                tokio::spawn(async move {
-                    wait_from_reply(told, accept_timeout).await;
-                    let Some(session) = session.upgrade() else {
-                        return;
-                    };
-                    let gave_up = datachan::give_up_data_connection(&logger, &mut *session.lock().await, Some(data_conn));
-                    if gave_up {
-                        slog::warn!(logger, "Client did not connect to data port in time");
-                    }
-                });
-            }
-            Ok(reply)
+    let sent = tx
+        .send(SwitchboardMessage::AssignDataPortCommand(args.session.clone(), data_conn, oneshot_tx))
+        .await;
+    let allocated = match sent {
+        Ok(()) => oneshot_rx.await,
+        Err(_) => {
+            datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
+            return Err(ControlChanErrorKind::InternalServerError.into());
         }
-        Ok(Err(_)) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Could not allocate passive port")),
-        Err(_) => Ok(Reply::new(ReplyCode::CantOpenDataConnection, "Internal error: Channel closed")),
+    };
+    let reply = match allocated {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(_)) => Reply::new(ReplyCode::CantOpenDataConnection, "Could not allocate passive port"),
+        Err(_) => Reply::new(ReplyCode::CantOpenDataConnection, "Internal error: Channel closed"),
+    };
+    if !reply.is_positive() {
+        // No port waits for the data connection, so a transfer command sent next gets 425 at once.
+        datachan::give_up_data_connection(&args.logger, &mut *args.session.lock().await, Some(data_conn));
+        return Ok(reply);
     }
+
+    let (accept_timeout, told) = {
+        let mut session = args.session.lock().await;
+        (session.data_timeouts.passive_accept, session.when_reply_written())
+    };
+    // The switchboard hands the connection over when the client opens it; this only gives up on it once
+    // the wait runs out, as the legacy mode's listener does. It does not keep the session alive.
+    let (session, logger) = (Arc::downgrade(&args.session), args.logger);
+    tokio::spawn(async move {
+        wait_from_reply(told, accept_timeout).await;
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        let gave_up = datachan::give_up_data_connection(&logger, &mut *session.lock().await, Some(data_conn));
+        if gave_up {
+            slog::warn!(logger, "Client did not connect to data port in time");
+        }
+    });
+    Ok(reply)
 }
 
 #[cfg(test)]

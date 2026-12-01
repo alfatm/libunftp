@@ -44,8 +44,8 @@ where
 {
     pub(crate) async fn handle_switchboard_message(&mut self, msg: SwitchboardMessage<Storage, User>) {
         match msg {
-            SwitchboardMessage::AssignDataPortCommand(session_arc, tx) => {
-                self.select_and_register_passive_port(session_arc, tx).await;
+            SwitchboardMessage::AssignDataPortCommand(session_arc, data_conn, tx) => {
+                self.select_and_register_passive_port(session_arc, data_conn, tx).await;
             }
             // This is sent from the control loop when it exits, so that the port is freed
             SwitchboardMessage::CloseDataPortCommand(session_arc) => {
@@ -68,10 +68,12 @@ where
     // the tcp_stream
     pub(crate) async fn dispatch_data_connection(&mut self, mut tcp_stream: tokio::net::TcpStream, connection: SocketAddrPair) {
         match self.switchboard.get_session_by_connection_pair(&connection).await {
-            Some(session) => {
-                // The switchboard keeps only the session's latest passive port, so the connection is
-                // for the data connection the session expects.
-                spawn_processing(self.logger.clone(), session, tcp_stream, None).await;
+            Some((session, data_conn)) => {
+                // The switchboard keeps only the session's latest passive port, but the session may have
+                // given up on it, or set up a data connection by PORT, since: the data connection's id has
+                // the session close a connection to the port then, which another client behind the
+                // client's NAT may have opened.
+                spawn_processing(self.logger.clone(), session, tcp_stream, Some(data_conn)).await;
                 self.switchboard.unregister_by_connection_pair(&connection);
             }
             None => {
@@ -83,14 +85,19 @@ where
         }
     }
 
-    async fn select_and_register_passive_port(&mut self, session_arc: SharedSession<Storage, User>, tx: oneshot::Sender<Result<Reply, PortAllocationError>>) {
+    async fn select_and_register_passive_port(
+        &mut self,
+        session_arc: SharedSession<Storage, User>,
+        data_conn: u64,
+        tx: oneshot::Sender<Result<Reply, PortAllocationError>>,
+    ) {
         slog::info!(self.logger, "Received internal message to allocate data port");
         // 1. reserve a port
         // 2. put the session_arc and tx in the hashmap with srcip+dstport as key
         // 3. put expiry time in LIFO list
         // 4. send reply to the client: "Entering Passive Mode ({},{},{},{},{},{})"
 
-        let port = self.switchboard.reserve(session_arc.clone()).await;
+        let port = self.switchboard.reserve(session_arc.clone(), data_conn).await;
         let session = session_arc.lock().await;
         if let Some(connection) = session.control_connection {
             let destination_ip = match connection.destination.ip() {

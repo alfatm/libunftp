@@ -50,7 +50,8 @@ const HASTY_ADDR: &str = "127.0.0.1:2162";
 const HASTE: Duration = Duration::from_millis(500);
 
 /// The same server as at [`HASTY_ADDR`], without FTPS, in pooled listener mode: its passive ports listen
-/// all the time, and the switchboard hands each connection to the session it belongs to.
+/// all the time, and the switchboard hands each connection to the session it belongs to. Active mode is on
+/// too, so that a session may set its data connection up by PORT after a PASV.
 const POOLED_ADDR: &str = "127.0.0.1:2163";
 const POOLED_PASSIVE_PORTS: std::ops::RangeInclusive<u16> = 2180..=2182;
 
@@ -521,6 +522,7 @@ async fn run_pooled_with_test_storage(addr: &'static str) {
     let server = ServerBuilder::new(Box::new(|| TestStorage))
         .authenticator(Arc::new(TestAuthenticator {}))
         .greeting("Welcome test")
+        .active_passive_mode(ActivePassiveMode::ActiveAndPassive)
         .passive_ports(POOLED_PASSIVE_PORTS)
         .pooled_listener_mode()
         .passive_accept_timeout(HASTE)
@@ -1980,6 +1982,35 @@ async fn a_pooled_passive_port_not_connected_to_in_time_gets_425() {
     let addr = client.pasv().await;
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// In pooled listener mode the switchboard hands a connection to a passive port to the session that reserved
+// it, found by the port and the client's address, which every client behind the same NAT shares. A PORT
+// after the PASV sets up the session's data connection elsewhere, and a connection to the passive port is
+// then closed rather than handed the transfer, which waits for the PORT's connection: here one that never
+// opens, so the transfer gets 425 once the wait runs out, and the next PORT carries a transfer. The
+// reservation used to be handed over without the data connection it was made for, and the connection to the
+// passive port got the file. Linux only, for the full accept queue that drops the SYN.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_passive_port_replaced_by_port_does_not_carry_its_transfer() {
+    initialize();
+    let mut client = Client::login_to(POOLED_ADDR).await;
+    let (_listener, _queued, stalled) = unanswering_listener().await;
+
+    let addr = client.pasv().await;
+    client.command(&stalled, "200 PORT command successful").await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    let neighbour = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(read_to_end(neighbour).await, "", "the connection to the replaced passive port is closed");
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+
+    let (active, port) = active_listener().await;
+    client.command(&port, "200 PORT command successful").await;
+    let data = accept(&active).await;
+    client.command("RETR content.txt", "150 Sending data").await;
+    assert_eq!(read_to_end(data).await, CONTENT);
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
