@@ -196,10 +196,19 @@ impl<User: UserDetail> StorageBackend<User> for Filesystem {
                 return Err(Error::from(ErrorKind::PermissionDenied).with_reply_text("Cannot write at an offset through a symbolic link"));
             }
         }
+        // A write at an offset continues the file that is there and never reaches past its end: the gap
+        // would be filled with zeros. APPE's offset is the length read before the transfer, so the file may
+        // since have been cut short or removed; REST may name any offset at all.
         let mut oo = cap_std::fs::OpenOptions::new();
-        oo.write(true).create(true);
+        oo.write(true).create(start_pos == 0);
         let file = cap_fs::open_with(self.root_fd.clone(), path, oo).await?;
         let mut file = tokio::fs::File::from_std(file.into_std());
+        if start_pos > 0 {
+            let len = file.metadata().await?.len();
+            if start_pos > len {
+                return Err(Error::from(ErrorKind::PermanentFileNotAvailable).with_reply_text("Cannot write past the end of the file"));
+            }
+        }
         file.set_len(start_pos).await?;
         file.seek(std::io::SeekFrom::Start(start_pos)).await?;
 

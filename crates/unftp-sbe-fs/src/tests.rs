@@ -327,3 +327,49 @@ fn fs_put_at_an_offset_through_a_symlink_leaves_the_target_whole() {
     assert_eq!(std::fs::read_to_string(root.path().join("target.txt")).unwrap(), "new");
     assert!(std::fs::symlink_metadata(root.path().join("link.txt")).unwrap().is_symlink());
 }
+
+// APPE writes at the length it read before the transfer. A file cut short or removed in between is refused,
+// not padded with zeros up to that length or created afresh. A write at the file's current length appends.
+#[test]
+fn fs_put_appending_to_a_file_cut_short_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("log.txt"), "x".repeat(1000)).unwrap();
+    let fs = Filesystem::new(root.path()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let user = DefaultUser {};
+    let appe_offset = rt.block_on(fs.metadata(&user, "/log.txt")).unwrap().len();
+
+    std::fs::write(root.path().join("log.txt"), "short").unwrap();
+    let refused = rt.block_on(fs.put(&user, b"more".as_ref(), "/log.txt", appe_offset)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::PermanentFileNotAvailable);
+    assert_eq!(refused.reply_text(), Some("Cannot write past the end of the file"));
+    assert_eq!(std::fs::read_to_string(root.path().join("log.txt")).unwrap(), "short");
+
+    std::fs::remove_file(root.path().join("log.txt")).unwrap();
+    let refused = rt.block_on(fs.put(&user, b"more".as_ref(), "/log.txt", appe_offset)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::PermanentFileNotAvailable);
+    assert!(!root.path().join("log.txt").exists(), "a write at an offset created the file");
+
+    std::fs::write(root.path().join("log.txt"), "short").unwrap();
+    rt.block_on(fs.put(&user, b"more".as_ref(), "/log.txt", 5)).unwrap();
+    assert_eq!(std::fs::read_to_string(root.path().join("log.txt")).unwrap(), "shortmore");
+}
+
+// REST may name any offset. One past the file's end is refused and leaves the file as it was, rather than
+// growing it to that length with zeros; one inside the file resumes there and drops the old tail.
+#[test]
+fn fs_put_resuming_past_the_end_writes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("data.bin"), "0123456789").unwrap();
+    let fs = Filesystem::new(root.path()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let user = DefaultUser {};
+
+    let refused = rt.block_on(fs.put(&user, b"more".as_ref(), "/data.bin", 1_000_000_000)).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::PermanentFileNotAvailable);
+    assert_eq!(refused.reply_text(), Some("Cannot write past the end of the file"));
+    assert_eq!(std::fs::read_to_string(root.path().join("data.bin")).unwrap(), "0123456789");
+
+    rt.block_on(fs.put(&user, b"XY".as_ref(), "/data.bin", 5)).unwrap();
+    assert_eq!(std::fs::read_to_string(root.path().join("data.bin")).unwrap(), "01234XY");
+}

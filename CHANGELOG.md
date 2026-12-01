@@ -11,6 +11,12 @@
   its next command. The same holds for a `Reply` from a custom `SITE` handler and any other reply text: a line break
   inside it is no longer sent; a reply of several lines is a `Reply::MultiLine` with one item per line. A greeting
   with a CR or LF in it is refused by `ServerBuilder::build`, as `help_text` already was.
+- unftp-sbe-fs: Refuse a write at an offset past the file's end, or into a file that is not there, with `550`
+  "Cannot write past the end of the file" (or the missing file's `550`), and leave the file as it was. `APPE`
+  writes at the length it read before the transfer, so a file cut short or removed meanwhile by another session was
+  padded with zeros up to that length, or created afresh full of zeros, before the appended bytes; a `REST` past the
+  end followed by `STOR` grew the file to the `REST` offset the same way, so `REST 1000000000` made a 1 GB sparse
+  file. RFC 3659 answers a `REST` past the end with `554`, which no storage error kind maps to yet.
 - unftp-sbe-gcs: Report a failure to get an access token, by service account key or by Workload Identity, as
   `450` when the token endpoint cannot be reached and `451` otherwise, never as `550` "file not available". `APPE`
   takes that reply from `metadata` for a missing object and uploads from offset 0, so a token fetch that failed
