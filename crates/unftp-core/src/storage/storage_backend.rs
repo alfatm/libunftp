@@ -383,17 +383,28 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// answers the upload with `426` whatever `put` returns. `ABOR` reaches the upload only through
     /// `input`, so one that arrives after `input` has reached EOF finds the upload finished, and the
     /// server answers it by what `put` returns: a read after EOF returns EOF again, whatever arrived
-    /// in between, a stall included.
+    /// in between, a stall included. An `ABOR` taken while the last read runs fails that read if it
+    /// was taken before the read found EOF, and cuts nothing otherwise, so what the read returns and
+    /// the server's reply agree.
     ///
-    /// After `ABOR` or a stall, the server waits for `put` to return for 5 seconds at most. A call
-    /// still running then is cancelled (its future dropped), and the upload is answered `426` once it
-    /// is. Dropping the future recalls only the work done inside it: a write already handed to a
-    /// blocking thread or a remote store can still land after the client has been told the upload
-    /// failed, and may by then overwrite a file the client deleted or replaced. A backend that must
-    /// never let that happen stages the upload apart from its target and publishes it with one final,
-    /// atomic step (a rename, a commit) taken inside the future, and stops any task or thread of its
-    /// own when the future is dropped. A call cancelled while it writes in place leaves under the
-    /// target whatever it had written.
+    /// Once `input` has returned EOF, the server never cancels `put`: it waits for it however long
+    /// it takes, answers the upload by what it returns, and an `ABOR` received meanwhile with `226`
+    /// after that. When the control connection ends meanwhile, `put` still runs to its end, with no
+    /// one left to answer. A graceful shutdown of the server waits for it too, for the shutdown's
+    /// grace period at most: the server reports the shutdown complete only once `put` has returned.
+    /// Past the grace, the server reports that the grace expired with `put` still running, and a host
+    /// that then exits drops it halfway, as a cancel would (see below).
+    ///
+    /// After `ABOR` or a stall cut an upload short before its end, the server waits for `put` to
+    /// return for 5 seconds at most. A call still running then is cancelled (its future dropped), and
+    /// the upload is answered `426` once it is. The control connection ending cuts the upload short
+    /// as `ABOR` does. Dropping the future recalls only the work done inside it: a write already
+    /// handed to a blocking thread or a remote store can still land after the client has been told
+    /// the upload failed, and may by then overwrite a file the client deleted or replaced. A backend
+    /// that must never let that happen stages the upload apart from its target and publishes it with
+    /// one final, atomic step (a rename, a commit) taken inside the future, and stops any task or
+    /// thread of its own when the future is dropped. A call cancelled while it writes in place leaves
+    /// under the target whatever it had written.
     ///
     /// A read that fails with [`std::io::ErrorKind::TimedOut`] means that no byte was read from
     /// `input` for the server's data stall timeout, and the server has closed the data connection.

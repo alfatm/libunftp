@@ -703,9 +703,10 @@ where
     /// restarts with each write of the storage backend that takes bytes, or each of its reads that
     /// returns some; the time the backend takes without writing or reading, such as to build a listing
     /// or to open a remote source, counts too. An upload's clock stops once the backend has read it to
-    /// EOF: the time the backend then takes to store it is no stall, however long. Only `ABOR` or the end
-    /// of the control connection cuts such a commit short, so a backend that hangs after EOF holds the
-    /// session until the client does one or the other.
+    /// EOF: the time the backend then takes to store it is no stall, however long. Nothing cuts such a
+    /// commit short, `ABOR` and the end of the control connection included: the upload is answered by
+    /// what the backend returns, so a backend that hangs after EOF holds the session's transfer for as
+    /// long as it hangs.
     ///
     /// A download or a listing that stalls is answered `426 Data connection stalled; transfer aborted`
     /// and its data connection closed at once; the backend's writes fail with

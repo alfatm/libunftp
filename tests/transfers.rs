@@ -69,6 +69,11 @@ const MAPPED_ADDR: &str = "[::ffff:127.0.0.1]:2173";
 const PROXIED_ADDR: &str = "127.0.0.1:2174";
 const PROXIED_CONTROL_PORT: u16 = 2121;
 
+/// A server of its own, started by the test that shuts it down, given [`SHUTDOWN_GRACE`] to do so.
+const SHUTDOWN_ADDR: &str = "127.0.0.1:2175";
+/// Far longer than a test waits for the shutdown.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -96,6 +101,9 @@ const HELD_ENTRIES: [&str; 3] = ["first.txt", "second.txt", "third.txt"];
 
 /// Like [`HELD`], and `get_into` and `put` panic once the probe releases them.
 const PANICKING: &str = "held-panicking";
+
+/// Like [`HELD`], and `put` reports [`Seen::Committed`] once the probe releases it.
+const COMMITTING: &str = "held-committing";
 
 /// Like [`WATCHED`], and once `put`'s reader fails, `put` holds until the probe releases it, reporting
 /// [`Seen::Cancelled`] if it is dropped first: a backend that does not end an upload cut short.
@@ -190,8 +198,10 @@ enum Seen {
     Wrote(std::result::Result<(), std::io::ErrorKind>),
     /// A held transfer was polled again, so something woke the data channel while the backend held it.
     PolledWhileHeld,
-    /// A held download was cancelled while the backend held it: its future was dropped.
+    /// A held transfer was cancelled while the backend held it: its future was dropped.
     Cancelled,
+    /// A held upload read to EOF ended once released, as it stores the upload.
+    Committed,
     /// The server dropped the error a slow `metadata` returned, so it has made its reply of it.
     Answered,
 }
@@ -447,7 +457,12 @@ impl StorageBackend<DefaultUser> for TestStorage {
         }
         let total = ended.map_err(|err| Error::new(ErrorKind::ConnectionClosed, err))?;
         if name.starts_with(HELD) {
+            let cancelled = ReportCancel(Some(probe.seen.clone()));
             hold(probe.release, &probe.seen).await;
+            cancelled.disarm();
+        }
+        if name.starts_with(COMMITTING) {
+            probe.seen.send(Seen::Committed).unwrap();
         }
         if name.starts_with(PANICKING) {
             panic!("the test backend panics, as asked");
@@ -770,30 +785,12 @@ async fn abor_fails_the_upload_the_backend_is_reading() {
     assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
 }
 
-// RFC 959 section 4.1.3: "If the FTP service command was already completed, the server will close the
-// data connection (if it is open) and respond with a 226 reply". An upload the backend has read to the
-// end and is still committing when ABOR arrives is not aborted.
-#[tokio::test(flavor = "current_thread")]
-async fn abor_after_the_backend_read_the_whole_upload_keeps_it() {
-    initialize();
-    let mut client = Client::login().await;
-    let name = format!("{HELD}-finished.txt");
-    let (mut seen, release) = probe(&name);
-
-    let addr = client.pasv().await;
-    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
-    let mut data = tcp_pasv_connect(addr).await.unwrap();
-    data.write_all(b"complete").await.unwrap();
-    data.shutdown().await.unwrap();
-    assert_eq!(next(&mut seen).await, Seen::Started);
-    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
-
-    // The backend holds the upload until the data channel has woken up for the ABOR.
-    client.send("ABOR").await;
-    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld);
-    release.send(()).unwrap();
-    assert_eq!(client.reply().await, "226 File successfully written");
-    assert_eq!(client.reply().await, "226 Closed data channel");
+/// Sends ABOR during a transfer, and returns once the server has counted it for the transfer: the STAT
+/// sent behind it is answered at once, after the ABOR was handled.
+async fn abor_counted(client: &mut Client) {
+    client.send("ABOR\r\nSTAT").await;
+    let status = client.reply().await;
+    rest_of_status(client, status).await;
 }
 
 // RFC 959 section 4.1.3: ABOR aborts a download in progress as it aborts an upload. The data connection is
@@ -1604,8 +1601,7 @@ async fn a_transfer_whose_data_channel_panics_gets_451() {
 
 // An ABOR counted for a transfer whose backend then panics gets its 226 after the 451, as the ABORs a
 // transfer received are answered after its final reply (RFC 959, section 4.1.3). The upload has been read
-// to its end, so the ABOR does not abort it: the backend, holding the upload, is polled again for it, and
-// panics once released.
+// to its end, so the ABOR does not abort it: the backend, holding the upload, panics once released.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abor_counted_before_the_backend_panics_is_answered_after_the_451() {
     initialize();
@@ -1621,8 +1617,7 @@ async fn an_abor_counted_before_the_backend_panics_is_answered_after_the_451() {
     assert_eq!(next(&mut seen).await, Seen::Started);
     assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
 
-    client.send("ABOR").await;
-    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld, "the ABOR reached the upload");
+    abor_counted(&mut client).await;
     release.send(()).unwrap();
     assert_eq!(client.reply().await, "451 Requested action aborted: local error in processing");
     assert_eq!(client.reply().await, "226 Closed data channel");
@@ -2235,8 +2230,7 @@ async fn abors_streamed_during_an_upload_wait_behind_the_first() {
     assert_eq!(next(&mut seen).await, Seen::Started);
     assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
 
-    client.send("ABOR").await;
-    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld, "the first ABOR did not reach the upload");
+    abor_counted(&mut client).await;
     let held = ["ABOR"; 15].join("\r\n");
     client.send(&format!("{held}\r\nSTAT")).await;
     let status = client.reply().await;
@@ -2284,6 +2278,49 @@ async fn an_upload_the_backend_holds_after_abor_is_answered_within_the_grace() {
     assert_eq!(client.reply().await, "226 Closed data channel");
     assert_eq!(seen.try_recv(), Ok(Seen::Cancelled), "the upload's call outlived its 426");
     client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+/// Longer than the grace a backend gets to end an upload cut short before it is cancelled.
+const PAST_THE_GRACE: Duration = ABORTED_CALL_GRACE.saturating_add(Duration::from_secs(1));
+
+/// Waits for a [`COMMITTING`] upload that nothing disturbed to end once released: the release wakes the
+/// held call, which the probe reports as its second poll, and the call then ends, rather than being
+/// cancelled.
+async fn committed_once_released(seen: &mut mpsc::UnboundedReceiver<Seen>) {
+    assert_eq!(next(seen).await, Seen::PolledWhileHeld, "the release did not wake the held commit");
+    assert_eq!(next(seen).await, Seen::Committed);
+}
+
+// RFC 959 section 4.1.3: ABOR after the transfer has completed is answered 226, after the transfer's own
+// reply. An upload the backend has read to its end is complete, however long the backend then takes to
+// store it: ABOR neither cuts it short nor, past the grace a cut upload gets, cancels the call. The upload
+// is answered by what `put` returns, the ABOR right after. Cancelled, a backend that stores in a task of
+// its own would store the file after the client was told the upload failed, and one that stores inside
+// `put` would stop halfway.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_during_a_commit_past_the_grace_waits_for_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{COMMITTING}-abor-past-the-grace.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+
+    abor_counted(&mut client).await;
+    let mut early = String::new();
+    let answered = tokio::time::timeout(PAST_THE_GRACE, client.replies.read_line(&mut early)).await;
+    assert!(answered.is_err(), "the upload was answered while the backend stored it: {early:?}");
+    assert_eq!(seen.try_recv(), Err(mpsc::error::TryRecvError::Empty), "the commit was disturbed");
+    release.send(()).expect("the commit was cancelled");
+    committed_once_released(&mut seen).await;
+    assert_eq!(client.reply().await, "226 File successfully written");
+    assert_eq!(client.reply().await, "226 Closed data channel");
 }
 
 /// Reads the control connection to its end, which the server closes once its control loop has ended.
@@ -2334,6 +2371,74 @@ async fn a_transfer_in_progress_is_aborted_by_the_end_of_the_control_connection(
     closed_by_the_server(&mut client).await;
     assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
     assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+}
+
+// An upload the backend has read to its end is complete, so the end of the control connection, which
+// aborts a transfer as ABOR does, cuts it short no more than ABOR does: with no one left to answer, the
+// backend still stores it, past the grace a cut upload gets, rather than be cancelled halfway.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_read_to_its_end_is_stored_after_the_control_connection_ends() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{COMMITTING}-control-closed.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+
+    client.commands.shutdown().await.unwrap();
+    closed_by_the_server(&mut client).await;
+    let disturbed = tokio::time::timeout(PAST_THE_GRACE, seen.recv()).await;
+    assert!(disturbed.is_err(), "the commit was disturbed: {disturbed:?}");
+    release.send(()).expect("the commit was cancelled");
+    committed_once_released(&mut seen).await;
+}
+
+// A graceful shutdown ends every control loop at once, which aborts a transfer in progress, but an upload
+// the backend has read to its end is complete: the shutdown waits, within its grace period, for the backend
+// to store it, rather than complete while the backend is halfway through, the host then exiting under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_graceful_shutdown_waits_for_an_upload_read_to_its_end() {
+    initialize();
+    let (shut_down, shutdown_indicator) = oneshot::channel::<()>();
+    let server = ServerBuilder::new(Box::new(|| TestStorage))
+        .authenticator(Arc::new(TestAuthenticator {}))
+        .greeting("Welcome test")
+        .shutdown_indicator(async move {
+            // The test dropping the sender shuts the server down too.
+            let _ = shutdown_indicator.await;
+            libunftp::options::Shutdown::new().grace_period(SHUTDOWN_GRACE)
+        })
+        .build()
+        .unwrap();
+    let mut listening = tokio::spawn(server.listen(SHUTDOWN_ADDR));
+    let mut client = Client::login_to(SHUTDOWN_ADDR).await;
+    let name = format!("{COMMITTING}-graceful-shutdown.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+
+    shut_down.send(()).unwrap();
+    closed_by_the_server(&mut client).await;
+    let completed = tokio::time::timeout(PAST_THE_GRACE, &mut listening).await;
+    assert!(completed.is_err(), "the shutdown completed while the backend stored the upload: {completed:?}");
+    assert_eq!(seen.try_recv(), Err(mpsc::error::TryRecvError::Empty), "the commit was disturbed");
+    release.send(()).expect("the commit was cancelled");
+    committed_once_released(&mut seen).await;
+    let completed = tokio::time::timeout(PATIENCE, listening).await;
+    let listened = completed.expect("the shutdown did not complete once the upload was stored").unwrap();
+    assert!(listened.is_ok(), "the shutdown did not complete gracefully: {listened:?}");
 }
 
 // A client may pipeline its next transfer and QUIT during a transfer: PASV, RETR and QUIT are all held
@@ -2388,4 +2493,77 @@ async fn abor_behind_a_quit_waiting_for_a_transfer_cancels_the_transfer() {
     let late = TcpStream::connect(addr).await.map(|_| ()).map_err(|err| err.kind());
     assert_eq!(late, Err(std::io::ErrorKind::ConnectionRefused), "the passive port is still open");
     assert!(untouched(&name), "the backend saw the cancelled download");
+}
+
+// A graceful shutdown waits only for an upload's `put` after EOF. Anything else a session holds lets the
+// shutdown go at once: a hold leaked anywhere would make every shutdown wait its whole grace. Each of the
+// tests below runs a server of its own, on its own address, with a grace far longer than the wait it allows.
+fn shutdown_test_server(addr: &'static str) -> (oneshot::Sender<()>, tokio::task::JoinHandle<std::result::Result<(), libunftp::ServerError>>) {
+    let (shut_down, shutdown_indicator) = oneshot::channel::<()>();
+    let server = ServerBuilder::new(Box::new(|| TestStorage))
+        .authenticator(Arc::new(TestAuthenticator {}))
+        .greeting("Welcome test")
+        .shutdown_indicator(async move {
+            let _ = shutdown_indicator.await;
+            libunftp::options::Shutdown::new().grace_period(SHUTDOWN_GRACE)
+        })
+        .build()
+        .unwrap();
+    (shut_down, tokio::spawn(server.listen(addr)))
+}
+
+async fn shutdown_completes_at_once(shut_down: oneshot::Sender<()>, listening: tokio::task::JoinHandle<std::result::Result<(), libunftp::ServerError>>) {
+    shut_down.send(()).unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(2), listening).await;
+    let listened = completed.expect("the shutdown did not complete at once").unwrap();
+    assert!(listened.is_ok(), "{listened:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_idle_session_with_a_passive_port() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2176");
+    let mut client = Client::login_to("127.0.0.1:2176").await;
+    client.pasv().await;
+    shutdown_completes_at_once(shut_down, listening).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_stor_still_waiting_for_its_data_connection() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2177");
+    let mut client = Client::login_to("127.0.0.1:2177").await;
+    client.pasv().await;
+    client.command("STOR shutdown-queued.txt", "150 Ready to receive data").await;
+    shutdown_completes_at_once(shut_down, listening).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_download_in_progress() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2178");
+    let mut client = Client::login_to("127.0.0.1:2178").await;
+    let name = format!("{HELD}-shutdown-download.txt");
+    let (_seen, _never_released) = probe(&name);
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+    shutdown_completes_at_once(shut_down, listening).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_upload_before_its_end() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2179");
+    let mut client = Client::login_to("127.0.0.1:2179").await;
+    let name = format!("{WATCHED}-shutdown-before-eof.txt");
+    let (mut seen, _release) = probe(&name);
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"partial").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    shutdown_completes_at_once(shut_down, listening).await;
 }

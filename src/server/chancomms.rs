@@ -2,6 +2,7 @@
 #![cfg_attr(not(feature = "proxy_protocol"), allow(dead_code, unused_imports))]
 
 use super::session::SharedSession;
+use super::shutdown;
 use crate::{
     auth::UserDetail,
     server::controlchan::Reply,
@@ -25,6 +26,9 @@ pub struct QueuedCommand {
     pub cwd: PathBuf,
     /// Tells if the data connection is secured with TLS, as `PROT P` asked.
     pub data_tls: bool,
+    /// Keeps the server's graceful shutdown waiting while an upload's backend call stores what it has read
+    /// to its end; `None` once the session's control loop has ended.
+    pub shutdown_hold: Option<shutdown::Hold>,
 }
 
 /// The session's handle on a transfer command, from the moment it is handed to a data connection until

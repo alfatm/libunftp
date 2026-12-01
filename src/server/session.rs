@@ -8,6 +8,7 @@ use crate::server::controlchan::commands::passive_common::PassiveListener;
 use crate::server::controlchan::{Reply, ReplyCode};
 use crate::server::datachan::{AbortedBackendCalls, DataTimeouts};
 use crate::server::failed_logins::FailedLoginsCache;
+use crate::server::shutdown;
 use crate::server::switchboard::SocketAddrPair;
 use crate::server::switchboard::SwitchboardKey;
 use std::{
@@ -120,6 +121,10 @@ where
     pub(crate) passive_listener: PassiveListener,
     // This may not be needed here...
     pub control_msg_tx: Option<Sender<ControlChanMsg>>,
+    // A hold on the server's graceful shutdown, taken from the control loop's listener and handed to each
+    // transfer queued, so that an upload read to its end keeps the shutdown waiting until its backend call
+    // returns. Dropped as the control loop ends, so that a session that outlives its loop holds nothing.
+    pub(crate) shutdown_hold: Option<shutdown::Hold>,
     // The socket address of the client on the control channel
     pub source: SocketAddr,
     // The control connection over the proxy protocol
@@ -178,6 +183,7 @@ where
             aborted_calls: AbortedBackendCalls::default(),
             passive_listener: PassiveListener::default(),
             control_msg_tx: None,
+            shutdown_hold: None,
             source,
             control_connection: None,
             switchboard_active_datachan: None,
@@ -234,6 +240,11 @@ where
         self
     }
 
+    pub(crate) fn shutdown_hold(mut self, hold: Option<shutdown::Hold>) -> Self {
+        self.shutdown_hold = hold;
+        self
+    }
+
     /// Tells if a transfer command was handed to a data connection that is open, that is, if a transfer
     /// is in progress. The control channel does not time out then, and holds back the commands that
     /// would be answered before the transfer.
@@ -270,8 +281,14 @@ where
         // The data loop takes the receiver from the session once the client opens the data connection.
         let connected = self.data_cmd_rx.is_none();
         let (handle, abort) = chancomms::transfer_handle(id, connected);
-        let (cwd, data_tls) = (self.cwd.clone(), self.data_tls);
-        tx.try_send(QueuedCommand { command, abort, cwd, data_tls })?;
+        let (cwd, data_tls, shutdown_hold) = (self.cwd.clone(), self.data_tls, self.shutdown_hold.clone());
+        tx.try_send(QueuedCommand {
+            command,
+            abort,
+            cwd,
+            data_tls,
+            shutdown_hold,
+        })?;
         self.last_transfer_id = id;
         self.transfer = Some(handle);
         self.transfer_reply_untaken = true;
@@ -312,8 +329,12 @@ where
     /// connection is cancelled, so that the connection is closed if the client opens it later, and a
     /// transfer in progress is aborted as by ABOR. RFC 959 (section 4.1.1, QUIT) has an unexpected close of
     /// the control connection take the effective action of an abort; with no one to answer, a transfer left
-    /// to run would hold the backend, and a data port still listening keeps the session alive.
+    /// to run would hold the backend, and a data port still listening keeps the session alive. An upload
+    /// already read to its end is complete, so the abort no more cuts it short than ABOR does: its backend
+    /// call stores it, with no one left to answer, and keeps a graceful shutdown waiting for it through
+    /// the hold its transfer took. The session's own hold goes with its loop.
     pub(crate) fn abort_transfer_on_exit(&mut self) {
+        self.shutdown_hold = None;
         let cancelled = self.cancel_queued_transfer();
         if !cancelled && let Some(transfer) = self.transfer.as_ref() {
             transfer.abort();
