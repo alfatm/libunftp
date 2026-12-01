@@ -171,9 +171,10 @@ impl Decoder for FtpCodec {
 // a CR or LF in it would end the line early and let the rest pass for another reply (RFC 959, section
 // 4.2, ends each reply line with CRLF). The line endings are the codec's own, written around this text.
 // `unftp-core` keeps a storage error's reply text on one line the same way, inside its public
-// `Error::with_reply_text`; sharing that code would add an item to that crate's public API.
+// `Error::with_reply_text`; sharing that code would add an item to that crate's public API. A tab passes:
+// it is a Telnet format effector (RFC 854) that ends no line, and a file name may hold one.
 fn one_line(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+    text.chars().map(|c| if c.is_control() && c != '\t' { '\u{fffd}' } else { c }).collect()
 }
 
 impl Encoder<Reply> for FtpCodec {
@@ -244,7 +245,7 @@ mod tests {
 
         let mut buf = BytesMut::new();
         codec.encode(Reply::new(ReplyCode::FileStatus, "a\r\n200 ok\x07\t"), &mut buf).unwrap();
-        assert_eq!(buf, "213 a\u{fffd}\u{fffd}200 ok\u{fffd}\u{fffd}\r\n".as_bytes());
+        assert_eq!(buf, "213 a\u{fffd}\u{fffd}200 ok\u{fffd}\t\r\n".as_bytes());
     }
 
     // A middle line that starts with a digit is still indented, so that it cannot pass for the last line;

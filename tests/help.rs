@@ -94,6 +94,18 @@ fn help_text_rejects_lone_lf() {
 }
 
 #[test]
+fn greeting_rejects_a_line_break() {
+    // The greeting is one line of the 220 reply: a line break would leave the rest for the first command.
+    let root = std::env::temp_dir();
+    let builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap())).greeting("Welcome\r\n230 Logged in");
+    assert!(builder.build().is_err(), "the greeting must not contain a line break");
+
+    let root = std::env::temp_dir();
+    let builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap())).greeting("Welcome\tto FTP");
+    assert!(builder.build().is_ok(), "a greeting with a tab is one line");
+}
+
+#[test]
 fn help_text_rejects_lone_cr() {
     // A CR not followed by LF is not valid in a Telnet line.
     let root = std::env::temp_dir();

@@ -532,8 +532,9 @@ where
 
     /// Set the greeting that will be sent to the client after connecting.
     ///
-    /// The greeting is sent as one line of the `220` reply: a control character in it, a carriage
-    /// return (`\r`) or a line feed (`\n`) included, is sent as U+FFFD.
+    /// The greeting is sent as one line of the `220` reply, so it must not contain a carriage return
+    /// (`\r`) or a line feed (`\n`); if it does, [`build`](Self::build) returns an error. Any other
+    /// control character but a tab is sent as U+FFFD.
     ///
     /// # Example
     ///
@@ -551,6 +552,11 @@ where
     /// server.greeting("Welcome to my FTP Server").build();
     /// ```
     pub fn greeting(mut self, greeting: &'static str) -> Self {
+        // A line break would end the 220 reply early and leave the rest for the client's first command.
+        if greeting.contains(['\r', '\n']) {
+            self.configuration_error
+                .get_or_insert_with(|| format!("greeting contains a line break: {greeting:?}"));
+        }
         self.greeting = greeting;
         self
     }
@@ -561,7 +567,8 @@ where
     /// logging in, know which server software it talks to. Use this to send something else.
     ///
     /// Each item is sent as one line of the reply, so it must not contain a carriage return (`\r`)
-    /// or a line feed (`\n`). If one does, [`build`](Self::build) returns an error.
+    /// or a line feed (`\n`). If one does, [`build`](Self::build) returns an error. Any other control
+    /// character but a tab is sent as U+FFFD.
     ///
     /// # Example
     ///
