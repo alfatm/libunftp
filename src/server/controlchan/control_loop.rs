@@ -389,7 +389,10 @@ where
                     },
                     _ = &mut timeout_delay => {
                         let session = shared_session.lock().await;
-                        match session.transfer_in_progress() {
+                        // A QUIT waiting for a transfer still waiting for its data connection is no idle
+                        // session either: the transfer gets its 425 once that wait runs out, then the QUIT
+                        // its 221.
+                        match transfer_holds_commands(&session, &held) {
                             true => None,
                             false => Some(Err(ControlChanError::new(ControlChanErrorKind::ControlChannelTimeout)))
                         }
@@ -661,7 +664,8 @@ where
 
 /// Tells if the session's transfer holds back every command read now but ABOR and STAT without a path:
 /// while it is in progress, and while its command waits for the data connection with a QUIT waiting for
-/// it first in `held`. ABOR then aborts the transfer the QUIT waits for, at once.
+/// it first in `held`. ABOR then aborts the transfer the QUIT waits for, at once. The idle timeout does not
+/// run meanwhile.
 fn transfer_holds_commands<Storage, User>(session: &Session<Storage, User>, held: &VecDeque<Result<Event, ControlChanError>>) -> bool
 where
     User: UserDetail + 'static,

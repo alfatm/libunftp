@@ -39,8 +39,10 @@ const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/s
 const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/server.key");
 const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.pem");
 
-/// The same server, closing a control connection idle for a second.
+/// The same server, closing a control connection idle for a second, and waiting [`IMPATIENT_ACCEPT`],
+/// longer than that, for a client to connect to a passive port.
 const IMPATIENT_ADDR: &str = "127.0.0.1:2159";
+const IMPATIENT_ACCEPT: Duration = Duration::from_secs(2);
 
 /// The FTPS server, waiting only [`HASTE`] for a client to connect to a passive port and for it to end
 /// the TLS handshake on a data connection or on the control connection.
@@ -545,7 +547,7 @@ fn initialize() {
                 tokio::join!(
                     run_with_test_storage(ADDR, false, None, None),
                     run_with_test_storage(FTPS_ADDR, true, None, None),
-                    run_with_test_storage(IMPATIENT_ADDR, false, Some(1), None),
+                    run_with_test_storage(IMPATIENT_ADDR, false, Some(1), Some(IMPATIENT_ACCEPT)),
                     run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
                     run_pooled_with_test_storage(POOLED_ADDR),
                     run_stalling_with_test_storage(STALLING_ADDR),
@@ -1429,6 +1431,24 @@ async fn quit_waits_for_a_transfer_whose_data_connection_never_opens() {
     initialize();
     let mut client = Client::login_to(HASTY_ADDR).await;
     let name = format!("{HELD}-download-quit-early.txt");
+    let (_seen, _release) = probe(&name);
+
+    client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    client.send("QUIT").await;
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+    assert_eq!(client.reply().await, "221 Bye!");
+    assert!(untouched(&name), "the backend saw a download whose data connection never opened");
+}
+
+// The QUIT waiting so holds off the idle timeout, as the transfer in progress it waits for would: here the
+// session's idle timeout is shorter than its passive port's wait, and still the transfer gets its 425 and
+// the QUIT its 221, rather than the idle session's 421.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_waiting_for_a_transfer_holds_off_the_idle_timeout() {
+    initialize();
+    let mut client = Client::login_to(IMPATIENT_ADDR).await;
+    let name = format!("{HELD}-download-quit-impatient.txt");
     let (_seen, _release) = probe(&name);
 
     client.pasv().await;
