@@ -710,7 +710,7 @@ mod mlsd {
     }
 
     fn setup_files(root: &Path) {
-        std::fs::write(&root.join("test_file.txt"), b"test content").unwrap();
+        std::fs::write(root.join("test_file.txt"), b"test content").unwrap();
         std::fs::create_dir(root.join("test_dir")).unwrap();
         std::fs::File::create(root.join("test_dir/file_in_subdir.txt")).unwrap();
     }
@@ -730,7 +730,7 @@ mod mlsd {
 
         let facts = parts[0].split(';').collect::<Vec<_>>();
         for fact in expected {
-            assert!(facts.contains(&fact), "Facts part should contain {}, got: {}", fact, parts[0]);
+            assert!(facts.contains(fact), "Facts part should contain {}, got: {}", fact, parts[0]);
         }
     }
 
@@ -794,7 +794,7 @@ mod mlsd {
             .find(|line| line.contains(" file_in_subdir.txt"))
             .expect("Should return file_in_subdir.txt");
 
-        check_facts(&file_line, &["type=file", "size=0"]);
+        check_facts(file_line, &["type=file", "size=0"]);
 
         ftp.read_response(226).await.unwrap();
     }
