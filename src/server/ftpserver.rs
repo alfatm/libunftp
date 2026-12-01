@@ -620,7 +620,9 @@ where
     /// Sets how long a passive data port, opened by `PASV` or `EPSV`, waits for the client to connect,
     /// counted from when the reply that names the port is written. The default is 15 seconds. A client
     /// that does not read that reply keeps the port until the [idle session timeout](Self::idle_session_timeout)
-    /// ends the write, and its session with it.
+    /// ends the write, and its session with it: at most that timeout plus this wait. That bound is for a
+    /// client that reads nothing. One that keeps reading a long reply written ahead of the port's, however
+    /// slowly, keeps its one port, and its session, for as long as it reads.
     ///
     /// Once the wait runs out, a transfer command sent for the port is answered
     /// `425 Can't open data connection`, and one sent after that, with no `PASV` or `EPSV` before it, is
