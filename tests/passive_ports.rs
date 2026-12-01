@@ -32,6 +32,8 @@ struct Settings {
     passive_ports: RangeInclusive<u16>,
     idle_session_secs: Option<u64>,
     help_text: Option<Vec<String>>,
+    // Whether each session binds its passive ports through a [`FailingSecondBind`].
+    second_bind_fails: bool,
 }
 
 impl Settings {
@@ -40,6 +42,7 @@ impl Settings {
             passive_ports,
             idle_session_secs: None,
             help_text: None,
+            second_bind_fails: false,
         }
     }
 }
@@ -65,10 +68,34 @@ async fn serve(settings: Settings) -> SocketAddr {
             if let Some(lines) = settings.help_text {
                 builder = builder.help_text(lines);
             }
+            if settings.second_bind_fails {
+                builder = builder.binder(FailingSecondBind::default());
+            }
             tokio::spawn(builder.build().unwrap().service(stream));
         }
     });
     addr
+}
+
+/// Binds a session's first passive port to the first port of the range, and fails every bind after it,
+/// as a binder whose port another process took in between would.
+#[derive(Debug, Default)]
+struct FailingSecondBind {
+    binds: u32,
+}
+
+#[async_trait::async_trait]
+impl libunftp::options::Binder for FailingSecondBind {
+    async fn bind(&mut self, local_addr: IpAddr, passive_ports: RangeInclusive<u16>) -> std::io::Result<TcpSocket> {
+        self.binds += 1;
+        if self.binds > 1 {
+            return Err(std::io::ErrorKind::AddrInUse.into());
+        }
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(SocketAddr::new(local_addr, *passive_ports.start()))?;
+        Ok(socket)
+    }
 }
 
 /// A logged-in control connection that reads replies a line at a time.
@@ -196,6 +223,29 @@ async fn a_port_after_a_pasv_closes_the_passive_port() {
     assert_refused(passive_port).await;
     let accepted = tokio::time::timeout(PATIENCE, active.accept()).await;
     accepted.expect("the server did not connect to the PORT address in time").unwrap();
+}
+
+// A PASV closes the port the session holds before it binds the next one, and with it the task that would
+// have given up that port's data connection once its wait ran out. When the bind then fails, no new data
+// connection replaces the old one, so the PASV gives it up itself: a RETR queued for it gets its 425, once,
+// ahead of the PASV's own refusal, and the session goes on with no transfer left waiting.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_pasv_gives_up_the_transfer_waiting_for_the_port_it_closed() {
+    const PORT: u16 = 2241;
+    let addr = serve(Settings {
+        second_bind_fails: true,
+        ..Settings::passive_ports(PORT..=PORT)
+    })
+    .await;
+    let mut client = Client::login(addr).await;
+
+    assert_eq!(client.pasv().await.port(), PORT);
+    client.command("RETR never-connected.txt", "150 Sending data").await;
+    client.send("PASV").await;
+    assert_eq!(client.reply().await, "425 Can't open data connection", "the RETR's reply");
+    assert_eq!(client.reply().await, "425 No data connection established", "the PASV's reply");
+    assert_refused(PORT).await;
+    client.command("NOOP", "200 Successfully did nothing").await;
 }
 
 // A session's passive port is closed as the session ends, before the client reads the end of its
