@@ -9,7 +9,9 @@
 - libunftp: Set `SO_OOBINLINE` on control connections and read them until the socket would block, so an `ABOR` sent as
   urgent data (Python's `ftplib`, lftp's Synch) keeps all its bytes and is answered.
 - libunftp: Reject a command line whose text exceeds 8192 bytes with `500` and close the connection, also when its newline
-  arrives in the same read; previously only a buffered line without a newline was rejected.
+  arrives in the same read; previously only a buffered line without a newline was rejected. The text is counted
+  without its line ending, so the same text is accepted with `\r\n` as with `\n`, and the bytes of Telnet
+  subnegotiations dropped from the line count toward it.
 - unftp-core: Document what `StorageBackend::put` receives: the meaning of `start_pos` for `STOR`,
   `REST` and `APPE`, that the file ends at the last byte written, the `ConnectionAborted` read error
   that tells an unfinished upload (`ABOR`, or a network abort) from a finished one, whose bytes a

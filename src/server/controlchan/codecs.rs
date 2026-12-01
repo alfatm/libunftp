@@ -9,8 +9,10 @@ use bytes::{Buf, BytesMut};
 use std::io::Write;
 use tokio_util::codec::{Decoder, Encoder};
 
-// The most bytes we buffer while waiting for the '\n' that ends a command line. RFC 959 sets no
-// limit (vsftpd uses 4096); without one, a client could make the buffer grow until the idle timeout.
+// The most bytes of a command line's text, without its line ending, that we buffer while waiting for
+// the '\n' that ends it. RFC 959 sets no limit (vsftpd uses 4096); without one, a client could make the
+// buffer grow until the idle timeout. The line ending is left out so that the same text is accepted
+// whether it ends with "\r\n" or with a bare "\n".
 const MAX_LINE_LENGTH: usize = 8192;
 
 // Telnet's "interpret as command" byte (RFC 854). The control connection is a Telnet connection
@@ -85,8 +87,13 @@ impl FtpCodec {
         byte == b'\n'
     }
 
+    // Tells whether the text read so far, with the subnegotiations dropped from it, is over the limit.
+    // The text leaves out the '\n' that ends the line and a '\r' before it, as well as a '\r' that is
+    // the last byte read, which may yet turn out to start the line ending.
     fn too_long(&self) -> bool {
-        self.line.len().saturating_add(self.subnegotiated) > MAX_LINE_LENGTH
+        let text = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        text.len().saturating_add(self.subnegotiated) > MAX_LINE_LENGTH
     }
 }
 
@@ -222,6 +229,46 @@ mod tests {
 
         buf.extend_from_slice(b"a");
         let err = codec.decode(&mut buf).unwrap_err();
+        assert!(matches!(err.kind(), ControlChanErrorKind::CommandLineTooLong));
+    }
+
+    // The text of a DELE whose path makes it `len` bytes long.
+    fn dele_of_length(len: usize) -> Vec<u8> {
+        let mut text = b"DELE ".to_vec();
+        text.resize(len, b'a');
+        text
+    }
+
+    fn decode_line(text: &[u8], ending: &[u8]) -> Result<Option<Result<Command, ControlChanError>>, ControlChanError> {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::from(text);
+        buf.extend_from_slice(ending);
+        codec.decode(&mut buf)
+    }
+
+    // The limit holds the text without its line ending, so the same text is accepted or refused whether
+    // the line ends with CRLF or with a bare LF, and the newline arriving in the same read does not let a
+    // longer text through.
+    #[test]
+    fn decode_accepts_a_text_of_the_limit_with_either_line_ending() {
+        for ending in [&b"\r\n"[..], b"\n"] {
+            let decoded = decode_line(&dele_of_length(MAX_LINE_LENGTH), ending);
+            let path = "a".repeat(MAX_LINE_LENGTH - "DELE ".len());
+            assert_eq!(decoded.unwrap().expect("a whole line").unwrap(), Command::Dele { path }, "{ending:?}");
+        }
+    }
+
+    #[test]
+    fn decode_refuses_a_text_one_byte_over_the_limit_with_either_line_ending() {
+        for ending in [&b"\r\n"[..], b"\n"] {
+            let err = decode_line(&dele_of_length(MAX_LINE_LENGTH + 1), ending).unwrap_err();
+            assert!(matches!(err.kind(), ControlChanErrorKind::CommandLineTooLong), "{ending:?}");
+        }
+    }
+
+    #[test]
+    fn decode_refuses_a_long_line_whose_newline_is_in_the_same_read() {
+        let err = decode_line(&dele_of_length(9000), b"\r\n").unwrap_err();
         assert!(matches!(err.kind(), ControlChanErrorKind::CommandLineTooLong));
     }
 
