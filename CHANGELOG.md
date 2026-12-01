@@ -2,6 +2,20 @@
 
 ### Unreleased
 
+- libunftp: With FTPS required on the data channel, refuse `EPSV` and `PORT` without `PROT P` with `534`, as `PASV`
+  was, and refuse `RETR`, `STOR`, `STOU`, `APPE`, `LIST`, `NLST` and `MLSD` whenever `PROT P` is not in force, with
+  `521` "data connection cannot be opened with this PROT setting" (RFC 4217, section 10.2), the new
+  `ReplyCode::ProtSettingRefused`. `PROT C` is refused with `534` too (RFC 2228 lists it for a policy refusal), as
+  `CCC` is on the control channel. A client could move data in the clear through `EPSV` or `PORT`, or with `PROT C`
+  sent between `PASV` and opening the data connection. This holds for every user with `FtpsRequired::All`, and for
+  every user but `anonymous` with `FtpsRequired::Accounts`, which before checked only `PASV`, and let it through on a
+  TLS control channel without `PROT P`. `Accounts` now looks only at `PROT P`: a user on a plain control channel who
+  sends `PROT P` (accepted whenever TLS is configured) is let through, where before it was refused. A transfer command
+  so refused ends a `REST` offset, as an accepted `RETR`, `STOR`, `STOU` or `APPE` does, rather than leave it to the
+  next transfer.
+- libunftp: Run a transfer in the working directory and under the protection level in force when its command was
+  given. A client that opened the data connection and then sent `CWD` or `PROT` had its transfer read or write in the
+  directory, and with the protection, in force when the data connection opened.
 - unftp-core: `From<std::io::Error> for Error` takes out a storage error carried inside the I/O error
   (`std::io::Error::other(error)`), with its kind and reply text, instead of mapping the I/O error's kind. A
   backend whose `get` reader refused mid-download with such an error was answered `451 Local error` on `RETR`

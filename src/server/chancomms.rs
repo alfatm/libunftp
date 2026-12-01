@@ -9,15 +9,22 @@ use crate::{
     storage::{self, StorageBackend},
 };
 use std::fmt;
+use std::path::PathBuf;
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{oneshot, watch};
 
-/// A transfer command on its way to the data connection, with the transfer's subscription to ABOR.
+/// A transfer command on its way to the data connection, with the transfer's subscription to ABOR and the
+/// session state the transfer runs in. That state is taken as the client gives the command: a client may
+/// open the data connection first and then change directory or protection level before the command.
 #[derive(Debug)]
 pub struct QueuedCommand {
     pub command: DataChanCmd,
     pub abort: AbortSubscription,
+    /// The working directory the command's path is relative to.
+    pub cwd: PathBuf,
+    /// Tells if the data connection is secured with TLS, as `PROT P` asked.
+    pub data_tls: bool,
 }
 
 /// The session's handle on a transfer command, from the moment it is handed to a data connection until

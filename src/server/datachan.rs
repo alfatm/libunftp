@@ -58,7 +58,9 @@ where
     pub socket: TcpStream,
     pub control_msg_tx: Sender<ControlChanMsg>,
     pub storage: Arc<Storage>,
+    /// The working directory in force when the client gave the transfer command, set by `execute`.
     pub cwd: PathBuf,
+    /// The install's TLS configuration, which `execute` turns off for a command given without `PROT P`.
     pub ftps_mode: FtpsConfig,
     pub tls_handshake_timeout: Duration,
     pub stall_timeout: Duration,
@@ -720,8 +722,20 @@ where
 {
     /// Runs the transfer command and hands its final reply to the control loop, which ends the transfer
     /// as it writes the reply and then answers each ABOR the transfer received.
-    async fn execute(self, queued: QueuedCommand) {
-        let QueuedCommand { command, mut abort } = queued;
+    async fn execute(mut self, queued: QueuedCommand) {
+        let QueuedCommand {
+            command,
+            mut abort,
+            cwd,
+            data_tls,
+        } = queued;
+        // The client may have changed directory or protection level since it opened the data connection.
+        // The TLS handshake on the data connection waits for the command, so it follows the command's
+        // protection level too.
+        self.cwd = cwd;
+        if !data_tls {
+            self.ftps_mode = FtpsConfig::Off;
+        }
         let p = command.path().unwrap_or_default();
         slog::debug!(self.logger, "Data channel command received: {:?}", command; "path" => p);
         let control_msg_tx = self.control_msg_tx.clone();
@@ -1374,14 +1388,15 @@ where
         if let Some(transfer) = session.transfer.as_mut() {
             transfer.connected = true;
         }
-        let ftps_mode = if session.data_tls { session.ftps_config.clone() } else { FtpsConfig::Off };
+        // The working directory and protection level are the command's, set as it is executed. The user
+        // stays the one logged in: a session cannot switch user.
         let command_executor = DataCommandExecutor {
             user: session.user.clone(),
             socket,
             control_msg_tx,
             storage: Arc::clone(&session.storage),
-            cwd: session.cwd.clone(),
-            ftps_mode,
+            cwd: PathBuf::new(),
+            ftps_mode: session.ftps_config.clone(),
             tls_handshake_timeout: session.data_timeouts.tls_handshake,
             stall_timeout: session.data_timeouts.stall,
             logger,
@@ -1578,7 +1593,12 @@ mod tests {
             path: "file.txt".to_owned(),
             start_pos: 0,
         };
-        QueuedCommand { command, abort }
+        QueuedCommand {
+            command,
+            abort,
+            cwd: "/".into(),
+            data_tls: false,
+        }
     }
 
     // A data connection whose channel closed, since the client set up another one or sent ABOR, can get no

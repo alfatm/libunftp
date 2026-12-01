@@ -265,7 +265,8 @@ where
         // The data loop takes the receiver from the session once the client opens the data connection.
         let connected = self.data_cmd_rx.is_none();
         let (handle, abort) = chancomms::transfer_handle(id, connected);
-        tx.try_send(QueuedCommand { command, abort })?;
+        let (cwd, data_tls) = (self.cwd.clone(), self.data_tls);
+        tx.try_send(QueuedCommand { command, abort, cwd, data_tls })?;
         self.last_transfer_id = id;
         self.transfer = Some(handle);
         self.transfer_reply_untaken = true;
