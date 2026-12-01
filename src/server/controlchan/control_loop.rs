@@ -13,7 +13,7 @@ use crate::{
             auth::AuthMiddleware,
             codecs::FtpCodec,
             command::Command,
-            commands::{self, AuthParam},
+            commands::{self, AuthParam, passive_common::ClosePassiveListenerOnExit},
             error::ControlChanError,
             error::ControlChanErrorKind,
             ftps::{FtpsControlChanEnforcerMiddleware, FtpsDataChanEnforcerMiddleware},
@@ -40,7 +40,7 @@ use std::{
     net::SocketAddr,
     ops::RangeInclusive,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, PoisonError},
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -53,6 +53,7 @@ use tokio::{
         oneshot,
     },
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_util::codec::{Decoder, Framed};
 
@@ -70,11 +71,65 @@ type ControlChannel = Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec>;
 /// and waits for the next readiness event; when the urgent byte is the last one the client sent,
 /// that event never comes and ABOR is never answered. This stream keeps reading while the socket
 /// has bytes, so a short read costs one more read instead of a stall.
-struct ControlStream(TcpStream);
+///
+/// It records in `progress` when the socket last accepted bytes written to it, which bounds a write of
+/// replies by the time it makes no progress rather than by its length. It sits under TLS, so that the
+/// bytes counted are the ones the client's reads make room for, after the upgrade too.
+struct ControlStream {
+    stream: TcpStream,
+    progress: WriteProgress,
+}
+
+/// When the control connection's socket last accepted bytes written to it.
+#[derive(Clone)]
+struct WriteProgress(Arc<std::sync::Mutex<Instant>>);
+
+impl WriteProgress {
+    fn new() -> Self {
+        WriteProgress(Arc::new(std::sync::Mutex::new(Instant::now())))
+    }
+
+    fn last(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the progress a write's result shows: some bytes accepted.
+    fn record(&self, written: &Poll<io::Result<usize>>) {
+        if matches!(written, Poll::Ready(Ok(n)) if *n > 0) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        }
+    }
+}
+
+/// Writes `replies` to the control connection, giving up once the write has made no progress, the socket
+/// accepting none of its bytes, for `stall`. `None` when it gave up.
+///
+/// A client that stops reading its control connection blocks the write once the socket's buffers are full.
+/// The loop reads nothing and runs no idle timer during the write, and a passive port's wait starts only
+/// once its reply is written, so without a bound such a session, and its passive port, would stay open for
+/// good. The bound is on the time without progress, not on the write's length: a client that reads a long
+/// reply, such as a listing sent over the control connection, slowly but steadily is not cut off.
+async fn write_replies<S>(sink: &mut S, replies: impl Iterator<Item = Reply>, progress: &WriteProgress, stall: Duration) -> Option<Result<(), S::Error>>
+where
+    S: futures_util::Sink<Reply> + Unpin,
+{
+    let started = Instant::now();
+    let mut replies = futures_util::stream::iter(replies.map(Ok));
+    let mut send = std::pin::pin!(sink.send_all(&mut replies));
+    let mut sent = tokio::time::timeout_at(started + stall, &mut send).await;
+    while sent.is_err() {
+        let deadline = progress.last().max(started) + stall;
+        if deadline <= Instant::now() {
+            return None;
+        }
+        sent = tokio::time::timeout_at(deadline, &mut send).await;
+    }
+    sent.ok()
+}
 
 impl AsyncRead for ControlStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let stream = &self.get_mut().0;
+        let stream = &self.get_mut().stream;
         let mut read: io::Result<usize> = Err(io::ErrorKind::WouldBlock.into());
         while matches!(&read, Err(err) if err.kind() == io::ErrorKind::WouldBlock) {
             ready!(stream.poll_read_ready(cx))?;
@@ -87,23 +142,29 @@ impl AsyncRead for ControlStream {
 
 impl AsyncWrite for ControlStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.progress.record(&written);
+        written
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.progress.record(&written);
+        written
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }
 
@@ -237,6 +298,7 @@ where
     }
 
     let aborted_calls = session.aborted_calls.clone();
+    let passive_listener = session.passive_listener.clone();
     let shared_session: SharedSession<Storage, User> = Arc::new(Mutex::new(session));
 
     let event_chain = PrimaryEventHandler {
@@ -291,7 +353,12 @@ where
     };
 
     let codec = FtpCodec::new();
-    let cmd_and_reply_stream: Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec> = codec.framed(Box::new(ControlStream(tcp_stream)));
+    let write_progress = WriteProgress::new();
+    let control_stream = ControlStream {
+        stream: tcp_stream,
+        progress: write_progress.clone(),
+    };
+    let cmd_and_reply_stream: Framed<Box<dyn AsyncReadAsyncWriteSendUnpin>, FtpCodec> = codec.framed(Box::new(control_stream));
     let (mut reply_sink, mut command_source) = cmd_and_reply_stream.split();
 
     reply_sink.send(Reply::new(ReplyCode::ServiceReady, config.greeting)).await?;
@@ -301,6 +368,8 @@ where
         // The control channel event loop
         slog::info!(logger, "Starting control loop");
         let _cancel_aborted_call = CancelAbortedCallOnExit(aborted_calls);
+        // Dropped in the reverse order: the session's transfer is ended first, then its passive port closed.
+        let _close_passive_listener = ClosePassiveListenerOnExit(passive_listener);
         let _abort_transfer = AbortTransferOnExit(shared_session.clone());
         // The commands read while a transfer is in progress that would be answered before the transfer,
         // out of the order the client sent them in, in the order they were read. They wait here until the
@@ -486,7 +555,17 @@ where
                                 told_after_transfer.extend(told);
                                 Ok(start_tls)
                             } else {
-                                let sent = reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await;
+                                // A session whose client reads none of its replies for the idle session
+                                // timeout ends, and its passive port with it.
+                                let sent = write_replies(&mut reply_sink, replies, &write_progress, idle_session_timeout).await;
+                                let Some(sent) = sent else {
+                                    slog::warn!(
+                                        logger,
+                                        "Closing control connection: the client read none of the replies for {:?}",
+                                        idle_session_timeout
+                                    );
+                                    return;
+                                };
                                 for written in told {
                                     // A passive port whose wait has ended listens no more.
                                     let _ = written.send(());
@@ -546,8 +625,8 @@ where
                     // connection never opened, keep their place ahead of this one.
                     let replies_first = std::mem::take(&mut shared_session.lock().await.replies_first);
                     let replies = replies_first.into_iter().chain(std::iter::once(reply));
-                    let result = reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await;
-                    if result.is_err() {
+                    let result = write_replies(&mut reply_sink, replies, &write_progress, idle_session_timeout).await;
+                    if !matches!(result, Some(Ok(()))) {
                         slog::warn!(logger, "Could not send error reply to client");
                         return;
                     }

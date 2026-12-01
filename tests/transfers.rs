@@ -1503,8 +1503,9 @@ async fn a_transfer_whose_data_connection_a_pasv_replaced_gets_425() {
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
-// A connection the client opens to a passive port after a later PASV replaced it is closed: it does not take
-// the place of the data connection set up last, which carries the next transfer.
+// A passive port a later PASV replaced is closed before the client is told of the new one, so a connection
+// the client opens to it late is refused: it does not take the place of the data connection set up last,
+// which carries the next transfer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_connection_to_a_replaced_passive_port_is_closed() {
     initialize();
@@ -1512,8 +1513,8 @@ async fn a_late_connection_to_a_replaced_passive_port_is_closed() {
 
     let replaced = client.pasv().await;
     let addr = client.pasv().await;
-    let late = tcp_pasv_connect(replaced).await.unwrap();
-    assert_eq!(read_to_end(late).await, "", "the late connection is closed");
+    let late = TcpStream::connect(replaced).await.map(|_| ()).map_err(|err| err.kind());
+    assert_eq!(late, Err(std::io::ErrorKind::ConnectionRefused), "the replaced port is closed");
 
     client.command("RETR content.txt", "150 Sending data").await;
     assert_eq!(read_to_end(tcp_pasv_connect(addr).await.unwrap()).await, CONTENT);
@@ -2293,20 +2294,12 @@ async fn closed_by_the_server(client: &mut Client) {
     assert_eq!(rest, "", "unexpected replies after the control connection closed");
 }
 
-/// Waits for the server to close a data connection it has unread bytes on: with an end of file, or with
-/// a reset, which Linux sends in place of the end of file for a socket closed with bytes unread.
-async fn closed_with_unread_bytes(mut data: TcpStream) {
-    let mut buffer = [0_u8; 16];
-    let read = tokio::time::timeout(PATIENCE, data.read(&mut buffer)).await;
-    let read = read.expect("the data connection was not closed in time");
-    assert!(matches!(read, Ok(0) | Err(_)), "the server sent {read:?} on the upload's data connection");
-}
-
 // RFC 959, section 4.1.1: "An unexpected close on the control connection will cause the server to take the
 // effective action of an abort (ABOR) and a logout (QUIT)." A transfer command still waiting for its data
-// connection when the client closes the control connection never starts: the data connection the client
-// opens afterwards is closed, and the backend never sees the upload sent on it. The passive port outlives
-// the control connection, so without this the upload would run with no one to answer it.
+// connection when the client closes the control connection never starts: its passive port is closed
+// before the client reads the end of the control connection, so the data connection the client opens
+// afterwards is refused, and the backend never sees an upload. A port left listening would let the upload
+// run with no one to answer it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transfer_waiting_for_its_data_connection_ends_with_the_control_connection() {
     initialize();
@@ -2318,10 +2311,8 @@ async fn a_transfer_waiting_for_its_data_connection_ends_with_the_control_connec
     client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
     client.commands.shutdown().await.unwrap();
     closed_by_the_server(&mut client).await;
-    let mut data = tcp_pasv_connect(addr).await.unwrap();
-    // The server may have closed the data connection already.
-    let _ = data.write_all(b"orphaned").await;
-    closed_with_unread_bytes(data).await;
+    let late = TcpStream::connect(addr).await.map(|_| ()).map_err(|err| err.kind());
+    assert_eq!(late, Err(std::io::ErrorKind::ConnectionRefused), "the passive port is still open");
     assert!(untouched(&name), "the backend saw an upload whose control connection was gone");
 }
 
@@ -2343,33 +2334,6 @@ async fn a_transfer_in_progress_is_aborted_by_the_end_of_the_control_connection(
     closed_by_the_server(&mut client).await;
     assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
     assert_eq!(read_to_end(data).await, "", "the data connection is closed");
-}
-
-// A download the end of the control connection aborts has its backend call cancelled at once, though the
-// data channel keeps the call only once the abort reaches it, after the control loop has ended. The
-// session outlives the loop here: a passive port the client asked for and never opened holds it for the
-// port's whole wait, longer than the test waits, and the call must not live as long.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_download_aborted_by_the_end_of_the_control_connection_is_cancelled_at_once() {
-    initialize();
-    let mut client = Client::login().await;
-    let name = format!("{HELD}-download-control-closed-during.txt");
-    let (mut seen, _release) = probe(&name);
-
-    client.pasv().await;
-    let addr = client.pasv().await;
-    client.command(&format!("RETR {name}"), "150 Sending data").await;
-    let mut data = tcp_pasv_connect(addr).await.unwrap();
-    let mut first = [0_u8; CONTENT.len() / 2];
-    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
-    client.commands.shutdown().await.unwrap();
-    closed_by_the_server(&mut client).await;
-    let mut report = next(&mut seen).await;
-    // Closing the data connection may wake the held download before it is cancelled.
-    if report == Seen::PolledWhileHeld {
-        report = next(&mut seen).await;
-    }
-    assert_eq!(report, Seen::Cancelled);
 }
 
 // A client may pipeline its next transfer and QUIT during a transfer: PASV, RETR and QUIT are all held

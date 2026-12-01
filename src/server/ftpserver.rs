@@ -591,6 +591,14 @@ where
     /// A session that sends no command for that long, with no transfer in progress, is answered
     /// `421 Session timed out. Closing control connection` and its control connection is closed.
     ///
+    /// The same time bounds how long a write of replies to the control connection may make no progress,
+    /// in a transfer too: once the connection's buffers are full, a write that the connection accepts no
+    /// byte of for that long, because the client reads nothing, ends the session, and its control
+    /// connection is closed without a reply. The time counts from the last bytes the connection accepted,
+    /// so a client that reads a long reply slowly but steadily gets all of it, however long it takes. The
+    /// server reads no command while it writes, so without this bound a session whose client stopped
+    /// reading, and the passive port whose reply it was writing, stayed open for good.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -610,7 +618,11 @@ where
     }
 
     /// Sets how long a passive data port, opened by `PASV` or `EPSV`, waits for the client to connect,
-    /// counted from when the reply that names the port is written. The default is 15 seconds.
+    /// counted from when the reply that names the port is written. The default is 15 seconds. A client
+    /// that does not read that reply keeps the port until the [idle session timeout](Self::idle_session_timeout)
+    /// ends the write, and its session with it: at most that timeout plus this wait. That bound is for a
+    /// client that reads nothing. One that keeps reading a long reply written ahead of the port's, however
+    /// slowly, keeps its one port, and its session, for as long as it reads.
     ///
     /// Once the wait runs out, a transfer command sent for the port is answered
     /// `425 Can't open data connection`, and one sent after that, with no `PASV` or `EPSV` before it, is

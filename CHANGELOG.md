@@ -48,7 +48,9 @@
 - libunftp: Set `SO_OOBINLINE` on control connections and read them until the socket would block, so an `ABOR` sent as
   urgent data (Python's `ftplib`, lftp's Synch) keeps all its bytes and is answered.
 - libunftp: Reject a command line whose text exceeds 8192 bytes with `500` and close the connection, also when its newline
-  arrives in the same read; previously only a buffered line without a newline was rejected.
+  arrives in the same read; previously only a buffered line without a newline was rejected. The text is counted
+  without its line ending, so the same text is accepted with `\r\n` as with `\n`, and the bytes of Telnet
+  subnegotiations dropped from the line count toward it.
 - unftp-core: Document what `StorageBackend::put` receives: the meaning of `start_pos` for `STOR`,
   `REST` and `APPE`, that the file ends at the last byte written, the `ConnectionAborted` read error
   that tells an unfinished upload (`ABOR`, or a network abort) from a finished one, whose bytes a
@@ -149,6 +151,20 @@
   port is written. A `PASV` or `EPSV` read as a transfer's data connection opened is answered after the transfer,
   and its wait ran from the command: during a transfer longer than the wait, the port closed before the client
   learned of it, and the client's next transfer got `425`.
+- libunftp: In the legacy listener mode, a session holds at most one passive port. The `PASV`, `EPSV` or `PORT`
+  that sets up the next data connection closes the port the last `PASV` or `EPSV` opened before it is answered,
+  and the end of the session closes it too, so a late connection to a replaced port is refused. A `PASV` or `EPSV`
+  closes it before it binds its own, so a passive range of a single port serves each `PASV` of a session. Each
+  replaced port stayed bound until its wait ran out, so one client sending `PASV` in a loop could keep the whole
+  passive range bound, and every other session got `425`.
+- libunftp: Close the control connection of a client that reads none of its replies for the idle session timeout,
+  once the connection's buffers are full: a write of replies that the connection accepts no byte of for that long
+  ends the session. The time counts from the last bytes accepted, so a client that reads a long reply slowly but
+  steadily is not cut off. The write waited for good, and with it the session and its passive port: the idle
+  timer does not run during a write, and the port's wait starts once its reply is written. A port whose reply its
+  client does not read is now held for at most the idle session timeout plus `passive_accept_timeout`. A client
+  that keeps reading a long reply written ahead of the port's, however slowly, keeps its one port and its session
+  for as long as it reads.
 - libunftp: In the pooled listener mode, a passive port range of a single port works, and the last port of a range
   is handed out too. A single port divided by zero, which panicked the listener, and the search for a free port
   never reached the range's last port.
