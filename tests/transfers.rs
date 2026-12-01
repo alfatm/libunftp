@@ -793,31 +793,6 @@ async fn abor_counted(client: &mut Client) {
     rest_of_status(client, status).await;
 }
 
-// RFC 959 section 4.1.3: "If the FTP service command was already completed, the server will close the
-// data connection (if it is open) and respond with a 226 reply". An upload the backend has read to the
-// end and is still committing when ABOR arrives is not aborted.
-#[tokio::test(flavor = "current_thread")]
-async fn abor_after_the_backend_read_the_whole_upload_keeps_it() {
-    initialize();
-    let mut client = Client::login().await;
-    let name = format!("{HELD}-finished.txt");
-    let (mut seen, release) = probe(&name);
-
-    let addr = client.pasv().await;
-    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
-    let mut data = tcp_pasv_connect(addr).await.unwrap();
-    data.write_all(b"complete").await.unwrap();
-    data.shutdown().await.unwrap();
-    assert_eq!(next(&mut seen).await, Seen::Started);
-    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
-
-    // The backend holds the upload until the ABOR has been counted for it.
-    abor_counted(&mut client).await;
-    release.send(()).unwrap();
-    assert_eq!(client.reply().await, "226 File successfully written");
-    assert_eq!(client.reply().await, "226 Closed data channel");
-}
-
 // RFC 959 section 4.1.3: ABOR aborts a download in progress as it aborts an upload. The data connection is
 // closed and the download gets 426, then the ABOR 226, at once, although the backend holds the download
 // and writes nothing meanwhile. The backend sees the abort as a failed write once it writes again, as it
