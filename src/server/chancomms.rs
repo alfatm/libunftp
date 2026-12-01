@@ -9,23 +9,30 @@ use crate::{
     storage::{self, StorageBackend},
 };
 use std::fmt;
+use std::path::PathBuf;
 use thiserror::Error;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{oneshot, watch};
 
-/// A transfer command on its way to the data connection, with the transfer's subscription to ABOR.
+/// A transfer command on its way to the data connection, with the transfer's subscription to ABOR and the
+/// session state the transfer runs in. That state is taken as the client gives the command: a client may
+/// open the data connection first and then change directory or protection level before the command.
 #[derive(Debug)]
 pub struct QueuedCommand {
     pub command: DataChanCmd,
     pub abort: AbortSubscription,
+    /// The working directory the command's path is relative to.
+    pub cwd: PathBuf,
+    /// Tells if the data connection is secured with TLS, as `PROT P` asked.
+    pub data_tls: bool,
 }
 
 /// The session's handle on a transfer command, from the moment it is handed to a data connection until
 /// the control loop writes the transfer's final reply. ABOR reaches the transfer through it. A command
 /// still waiting for its data connection is dropped with its handle by `Session::cancel_queued_transfer`,
-/// when ABOR or a new data connection gives up on it. While the data connection is open, the control loop
-/// holds back every command but ABOR and STAT without a path, so no second transfer command can take the
-/// handle's place.
+/// when ABOR or a new data connection gives up on it, or as the control loop ends. While the data
+/// connection is open, the control loop holds back every command but ABOR and STAT without a path, so no
+/// second transfer command can take the handle's place.
 #[derive(Debug)]
 pub struct TransferHandle {
     id: u64,
@@ -55,7 +62,9 @@ impl TransferHandle {
         self.id
     }
 
-    /// Asks the transfer to abort. Each ABOR is answered once the transfer's final reply is written.
+    /// Asks the transfer to abort: for the first ABOR read during the transfer, or as the control loop
+    /// ends. The control loop answers each abort counted with a 226 right after the transfer's final reply;
+    /// an ABOR read behind the first waits for the transfer's end and is answered as one with no transfer.
     pub fn abort(&self) {
         self.aborts.send_modify(|aborts| *aborts += 1);
     }

@@ -270,7 +270,8 @@ where
         // The data loop takes the receiver from the session once the client opens the data connection.
         let connected = self.data_cmd_rx.is_none();
         let (handle, abort) = chancomms::transfer_handle(id, connected);
-        tx.try_send(QueuedCommand { command, abort })?;
+        let (cwd, data_tls) = (self.cwd.clone(), self.data_tls);
+        tx.try_send(QueuedCommand { command, abort, cwd, data_tls })?;
         self.last_transfer_id = id;
         self.transfer = Some(handle);
         self.transfer_reply_untaken = true;
@@ -305,6 +306,18 @@ where
         self.transfer = None;
         self.data_cmd_rx = None;
         true
+    }
+
+    /// Ends the session's transfer as its control loop ends: a transfer command still waiting for its data
+    /// connection is cancelled, so that the connection is closed if the client opens it later, and a
+    /// transfer in progress is aborted as by ABOR. RFC 959 (section 4.1.1, QUIT) has an unexpected close of
+    /// the control connection take the effective action of an abort; with no one to answer, a transfer left
+    /// to run would hold the backend, and a data port still listening keeps the session alive.
+    pub(crate) fn abort_transfer_on_exit(&mut self) {
+        let cancelled = self.cancel_queued_transfer();
+        if !cancelled && let Some(transfer) = self.transfer.as_ref() {
+            transfer.abort();
+        }
     }
 
     /// Gives up on the data connection `data_conn`, or on the session's last one if `None`, which the

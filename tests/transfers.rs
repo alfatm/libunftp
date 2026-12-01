@@ -39,8 +39,10 @@ const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/s
 const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/server.key");
 const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.pem");
 
-/// The same server, closing a control connection idle for a second.
+/// The same server, closing a control connection idle for a second, and waiting [`IMPATIENT_ACCEPT`],
+/// longer than that, for a client to connect to a passive port.
 const IMPATIENT_ADDR: &str = "127.0.0.1:2159";
+const IMPATIENT_ACCEPT: Duration = Duration::from_secs(2);
 
 /// The FTPS server, waiting only [`HASTE`] for a client to connect to a passive port and for it to end
 /// the TLS handshake on a data connection or on the control connection.
@@ -94,6 +96,10 @@ const HELD_ENTRIES: [&str; 3] = ["first.txt", "second.txt", "third.txt"];
 
 /// Like [`HELD`], and `get_into` and `put` panic once the probe releases them.
 const PANICKING: &str = "held-panicking";
+
+/// Like [`WATCHED`], and once `put`'s reader fails, `put` holds until the probe releases it, reporting
+/// [`Seen::Cancelled`] if it is dropped first: a backend that does not end an upload cut short.
+const STUCK: &str = "stuck";
 
 /// `metadata` of a file whose name starts with this reports to the [`probe`] that it was called, then
 /// holds until the probe releases it, then finds no file: its error reports [`Seen::Answered`] once the
@@ -413,7 +419,7 @@ impl StorageBackend<DefaultUser> for TestStorage {
         if name.starts_with(REFUSED) {
             return Err(Error::from(ErrorKind::PermissionDenied));
         }
-        if !name.starts_with(WATCHED) && !name.starts_with(HELD) {
+        if !name.starts_with(WATCHED) && !name.starts_with(HELD) && !name.starts_with(STUCK) {
             return Ok(tokio::io::copy(&mut input, &mut tokio::io::sink()).await?);
         }
         let probe = take_probe(path.as_ref());
@@ -433,6 +439,12 @@ impl StorageBackend<DefaultUser> for TestStorage {
             }
         };
         probe.seen.send(Seen::Ended(ended.as_ref().map(|n| *n).map_err(|err| err.kind()))).unwrap();
+        if name.starts_with(STUCK) && ended.is_err() {
+            let cancelled = ReportCancel(Some(probe.seen.clone()));
+            hold(probe.release, &probe.seen).await;
+            cancelled.disarm();
+            return Err(Error::from(ErrorKind::ConnectionClosed));
+        }
         let total = ended.map_err(|err| Error::new(ErrorKind::ConnectionClosed, err))?;
         if name.starts_with(HELD) {
             hold(probe.release, &probe.seen).await;
@@ -535,7 +547,7 @@ fn initialize() {
                 tokio::join!(
                     run_with_test_storage(ADDR, false, None, None),
                     run_with_test_storage(FTPS_ADDR, true, None, None),
-                    run_with_test_storage(IMPATIENT_ADDR, false, Some(1), None),
+                    run_with_test_storage(IMPATIENT_ADDR, false, Some(1), Some(IMPATIENT_ACCEPT)),
                     run_with_test_storage(HASTY_ADDR, true, None, Some(HASTE)),
                     run_pooled_with_test_storage(POOLED_ADDR),
                     run_stalling_with_test_storage(STALLING_ADDR),
@@ -1410,24 +1422,41 @@ async fn cwd_is_answered_while_another_reply_fills_the_control_channel() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
-// RFC 959, section 4.1.1: QUIT closes the session at once "if file transfer is not in progress". A transfer
-// command still waiting for its data connection then never starts: it gets 426 before the 221, and the
-// backend never sees it, even when the client opens the data connection afterwards.
+// RFC 959, section 4.1.1: QUIT closes the session at once only "if file transfer is not in progress". A
+// transfer command answered with 150 and still waiting for its data connection has been accepted, so the
+// QUIT waits for it. Here the client never opens the data connection: the transfer gets its 425 once the
+// passive port's wait runs out, then the QUIT its 221, and the backend never sees the transfer.
 #[tokio::test(flavor = "multi_thread")]
-async fn quit_cancels_a_transfer_waiting_for_its_data_connection() {
+async fn quit_waits_for_a_transfer_whose_data_connection_never_opens() {
     initialize();
-    let mut client = Client::login().await;
+    let mut client = Client::login_to(HASTY_ADDR).await;
     let name = format!("{HELD}-download-quit-early.txt");
     let (_seen, _release) = probe(&name);
 
-    let addr = client.pasv().await;
+    client.pasv().await;
     client.command(&format!("RETR {name}"), "150 Sending data").await;
     client.send("QUIT").await;
-    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "425 Can't open data connection");
     assert_eq!(client.reply().await, "221 Bye!");
-    let data = tcp_pasv_connect(addr).await.unwrap();
-    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
-    assert!(untouched(&name), "the backend saw the cancelled download");
+    assert!(untouched(&name), "the backend saw a download whose data connection never opened");
+}
+
+// The QUIT waiting so holds off the idle timeout, as the transfer in progress it waits for would: here the
+// session's idle timeout is shorter than its passive port's wait, and still the transfer gets its 425 and
+// the QUIT its 221, rather than the idle session's 421.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_waiting_for_a_transfer_holds_off_the_idle_timeout() {
+    initialize();
+    let mut client = Client::login_to(IMPATIENT_ADDR).await;
+    let name = format!("{HELD}-download-quit-impatient.txt");
+    let (_seen, _release) = probe(&name);
+
+    client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    client.send("QUIT").await;
+    assert_eq!(client.reply().await, "425 Can't open data connection");
+    assert_eq!(client.reply().await, "221 Bye!");
+    assert!(untouched(&name), "the backend saw a download whose data connection never opened");
 }
 
 // A NOOP sent during a transfer is answered after the transfer's final reply: answered at once, its 200 would
@@ -1953,10 +1982,11 @@ async fn abor_during_the_data_connections_tls_handshake_keeps_the_upload_from_th
 // An upload ABOR aborted before the backend's put was called never reaches put, on a plain data connection
 // too: a backend may cut the file down as it opens it (unftp-sbe-fs does), before its first read fails, so
 // put called after the ABOR would lose the file's content. The APPE's backend holds the size lookup it
-// starts with until the ABOR has been read, which the STAT behind it shows, as STAT is answered during a
-// transfer in the order it was sent. The data connection was opened before the APPE, so the transfer is in
-// progress from the APPE on, and the ABOR is counted for it rather than cancelling a transfer waiting for
-// its data connection.
+// starts with, and the ABOR is answered with 426 and 226 at once, during that lookup, rather than once the
+// backend answers it, which a backend that holds the lookup would never do. The lookup, let go afterwards,
+// ends without the upload reaching put, and what it returned is dropped once the session ends. The data
+// connection was opened before the APPE, so the transfer is in progress from the APPE on, and the ABOR is
+// counted for it rather than cancelling a transfer waiting for its data connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_aborted_before_put_is_called_never_reaches_put() {
     initialize();
@@ -1969,11 +1999,14 @@ async fn an_upload_aborted_before_put_is_called_never_reaches_put() {
     client.command(&format!("APPE {name}"), "150 Ready to receive data").await;
     assert_eq!(next(&mut looking_up).await, Seen::Started);
     client.send("ABOR").await;
-    client.stat().await;
-    release_lookup.send(()).unwrap();
     assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
     assert_eq!(read_to_end(data).await, "", "ABOR closes the data connection");
+    client.command("NOOP", "200 Successfully did nothing").await;
+    release_lookup.send(()).unwrap();
+    assert_eq!(next(&mut looking_up).await, Seen::PolledWhileHeld);
+    client.command("QUIT", "221 Bye!").await;
+    assert_eq!(next(&mut looking_up).await, Seen::Answered, "the lookup's result was kept past the session");
     assert_eq!(PUT_AT.lock().unwrap().get(&name), None, "put was called for the aborted upload");
 }
 
@@ -2126,6 +2159,30 @@ async fn a_slow_upload_that_keeps_moving_is_not_cut_short() {
     assert_eq!(client.reply().await, "226 File successfully written");
 }
 
+// A stall is the data connection's: once the client has sent the whole upload and closed the data
+// connection, the time the backend takes to store it is no stall, however long. The backend here commits
+// for longer than the stall timeout and the grace after it together, and nothing cuts the commit short:
+// a stall would wake it, which the probe reports, and then cancel it. The upload ends 226.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_the_backend_commits_past_the_stall_timeout_gets_226() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+    let name = format!("{HELD}-slow-commit.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+    let disturbed = tokio::time::timeout(STALL * 2 + ABORTED_CALL_GRACE, seen.recv()).await;
+    assert!(disturbed.is_err(), "the commit was disturbed: {disturbed:?}");
+    release.send(()).expect("the commit was cancelled");
+    assert_eq!(client.reply().await, "226 File successfully written");
+}
+
 // A download whose client reads slowly but steadily is not cut short either: the client takes a megabyte
 // at a time, pausing a tenth of the stall timeout in between, so the server, its socket buffers full,
 // writes on for three times the stall timeout.
@@ -2145,4 +2202,215 @@ async fn a_slow_download_that_keeps_moving_is_not_cut_short() {
     }
     assert_eq!(read_to_end(data).await, "", "the download is longer than it should be");
     assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+/// Reads the rest of a multi-line STAT reply whose first line is `first`.
+async fn rest_of_status(client: &mut Client, first: String) {
+    assert!(first.starts_with("211-"), "unexpected reply to STAT {first:?}");
+    let mut line = client.reply().await;
+    while !line.starts_with("211 ") {
+        line = client.reply().await;
+    }
+}
+
+// A client that streams ABOR while the backend commits an upload costs the session no more than the held
+// commands: the first ABOR is counted for the transfer, and each one behind it waits for the transfer's
+// end like any other command, so the control connection is read no further once sixteen wait. Every ABOR
+// still gets one 226, in order: the first right after the upload's reply, the others as ABORs with no
+// transfer. The STAT behind the first sixteen is answered at once and shows the server has read them;
+// the STAT behind the cap is read only after the upload, so its reply follows the held ABORs' 226s.
+#[tokio::test(flavor = "multi_thread")]
+async fn abors_streamed_during_an_upload_wait_behind_the_first() {
+    const FLOOD: usize = 4096;
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-upload-abor-flood.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+
+    client.send("ABOR").await;
+    assert_eq!(next(&mut seen).await, Seen::PolledWhileHeld, "the first ABOR did not reach the upload");
+    let held = ["ABOR"; 15].join("\r\n");
+    client.send(&format!("{held}\r\nSTAT")).await;
+    let status = client.reply().await;
+    rest_of_status(&mut client, status).await;
+    let flood = ["ABOR"; FLOOD].join("\r\n");
+    client.send(&format!("ABOR\r\nSTAT\r\n{flood}\r\nNOOP")).await;
+    release.send(()).unwrap();
+
+    assert_eq!(client.reply().await, "226 File successfully written");
+    assert_eq!(client.reply().await, "226 Closed data channel", "reply to the first ABOR");
+    for held in 0..16 {
+        assert_eq!(client.reply().await, "226 Data channel already closed", "reply to held ABOR {held}");
+    }
+    let status = client.reply().await;
+    rest_of_status(&mut client, status).await;
+    for abor in 0..FLOOD {
+        assert_eq!(client.reply().await, "226 Data channel already closed", "reply to ABOR {abor} behind the cap");
+    }
+    assert_eq!(client.reply().await, "200 Successfully did nothing");
+}
+
+// A backend that does not end an upload cut short by ABOR holds neither the transfer nor the session: the
+// server waits for it only for the grace an aborted download gets, then cancels the call, and answers the
+// upload with 426 and the ABOR with 226 only once the backend has dropped it. Told the upload failed, the
+// client may delete the file or store another; an upload left to land afterwards would undo that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_the_backend_holds_after_abor_is_answered_within_the_grace() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{STUCK}-upload-held-after-abor.txt");
+    let (mut seen, _never_released) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"partial").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+
+    client.send("ABOR").await;
+    assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
+    let mut aborted = String::new();
+    let read = tokio::time::timeout(ABORTED_CALL_GRACE + PATIENCE, client.replies.read_line(&mut aborted)).await;
+    read.expect("the upload was not answered within the grace").unwrap();
+    assert_eq!(aborted, "426 Connection closed; transfer aborted\r\n");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(seen.try_recv(), Ok(Seen::Cancelled), "the upload's call outlived its 426");
+    client.command("NOOP", "200 Successfully did nothing").await;
+}
+
+/// Reads the control connection to its end, which the server closes once its control loop has ended.
+async fn closed_by_the_server(client: &mut Client) {
+    let mut rest = String::new();
+    let read = tokio::time::timeout(PATIENCE, client.replies.read_to_string(&mut rest)).await;
+    read.expect("the server did not close the control connection in time").unwrap();
+    assert_eq!(rest, "", "unexpected replies after the control connection closed");
+}
+
+// RFC 959, section 4.1.1: "An unexpected close on the control connection will cause the server to take the
+// effective action of an abort (ABOR) and a logout (QUIT)." A transfer command still waiting for its data
+// connection when the client closes the control connection never starts: its passive port is closed
+// before the client reads the end of the control connection, so the data connection the client opens
+// afterwards is refused, and the backend never sees an upload. A port left listening would let the upload
+// run with no one to answer it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_waiting_for_its_data_connection_ends_with_the_control_connection() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{WATCHED}-upload-after-control-closed.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    client.commands.shutdown().await.unwrap();
+    closed_by_the_server(&mut client).await;
+    let late = TcpStream::connect(addr).await.map(|_| ()).map_err(|err| err.kind());
+    assert_eq!(late, Err(std::io::ErrorKind::ConnectionRefused), "the passive port is still open");
+    assert!(untouched(&name), "the backend saw an upload whose control connection was gone");
+}
+
+// The same for a transfer in progress: the end of the control connection aborts it, as ABOR would. The
+// backend's read fails, and the data connection is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_in_progress_is_aborted_by_the_end_of_the_control_connection() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{WATCHED}-upload-control-closed-during.txt");
+    let (mut seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"partial").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    client.commands.shutdown().await.unwrap();
+    closed_by_the_server(&mut client).await;
+    assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
+    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+}
+
+// A download the end of the control connection aborts has its backend call cancelled at once, though the
+// data channel keeps the call only once the abort reaches it, after the control loop has ended. The
+// session outlives the loop here: a passive port the client asked for and never opened holds it for the
+// port's whole wait, longer than the test waits, and the call must not live as long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_aborted_by_the_end_of_the_control_connection_is_cancelled_at_once() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-control-closed-during.txt");
+    let (mut seen, _release) = probe(&name);
+
+    client.pasv().await;
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+    client.commands.shutdown().await.unwrap();
+    closed_by_the_server(&mut client).await;
+    let mut report = next(&mut seen).await;
+    // Closing the data connection may wake the held download before it is cancelled.
+    if report == Seen::PolledWhileHeld {
+        report = next(&mut seen).await;
+    }
+    assert_eq!(report, Seen::Cancelled);
+}
+
+// A client may pipeline its next transfer and QUIT during a transfer: PASV, RETR and QUIT are all held
+// until the download ends, then handled one after the other. The RETR is queued before the client can open
+// the data connection the PASV's reply names, and the QUIT, handled right behind it, waits for that
+// transfer as for one in progress (RFC 959, section 4.1.1): the second download runs and gets its 226
+// before the 221.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_pipelined_behind_the_next_transfer_waits_for_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-before-pipelined-quit.txt");
+    let (_seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    client.send("PASV\r\nRETR content.txt\r\nQUIT").await;
+    client.stat().await;
+    release.send(()).unwrap();
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    let next_addr = client.pasv_reply().await;
+    assert_eq!(client.reply().await, "150 Sending data");
+    assert_eq!(read_to_end(tcp_pasv_connect(next_addr).await.unwrap()).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "221 Bye!");
+}
+
+// ABOR sent behind a QUIT that waits for a transfer still waiting for its data connection is answered at
+// once, as during a transfer: the transfer is cancelled with 426, the ABOR gets its 226, and the QUIT,
+// with no transfer left to wait for, its 221.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_behind_a_quit_waiting_for_a_transfer_cancels_the_transfer() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-abor-behind-quit.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    client.send("QUIT\r\nABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(client.reply().await, "221 Bye!");
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+    assert!(untouched(&name), "the backend saw the cancelled download");
 }
