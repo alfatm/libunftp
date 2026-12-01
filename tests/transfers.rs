@@ -1787,15 +1787,18 @@ async fn port_to_a_client_that_never_answers_gets_425_for_its_transfer() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
-/// How many of this host's sockets are connecting to the loopback `port` with their SYN not yet answered,
-/// as Linux lists them.
+/// How many of this host's sockets are connecting to `127.0.0.1:port` with their SYN not yet answered, as
+/// Linux lists them: the whole remote address in hex, its IPv4 address's bytes read in the host's byte
+/// order (`0100007F` on x86), and the state 02, SYN_SENT. Another process's socket connecting to the same
+/// port on another address is not counted.
 #[cfg(target_os = "linux")]
 fn connecting_to(port: u16) -> usize {
-    let remote = format!(":{port:04X}");
+    let host = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let remote = format!("{host:08X}:{port:04X}");
     let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
     let syn_sent = |line: &&str| {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        fields.get(2).is_some_and(|addr| addr.ends_with(&remote)) && fields.get(3) == Some(&"02")
+        fields.get(2) == Some(&remote.as_str()) && fields.get(3) == Some(&"02")
     };
     table.lines().skip(1).filter(syn_sent).count()
 }
