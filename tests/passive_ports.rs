@@ -3,6 +3,11 @@
 //! What a session's passive ports hold in the legacy listener mode, as an internet-facing server with a
 //! small passive port range sees it: a session holds one port at a time, whatever its client sends or
 //! fails to read, and none once it has ended.
+//!
+//! Each test starts a server of its own, on a control port the system picks, in the test's own runtime:
+//! nextest runs each test in a process of its own, and a server on a fixed address shared by the tests
+//! would be bound by one process only, so that a client could reach another process's server. The passive
+//! ranges are fixed, one per test, as the port a test checks must be the only one its server hands out.
 
 pub mod common;
 
@@ -10,72 +15,52 @@ use common::TestAuthenticator;
 use libunftp::ServerBuilder;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use unftp_sbe_fs::Filesystem;
-
-/// A server whose passive range holds two ports: a session that set up one can set up the next on the
-/// other, and a second session finds a port only if the first holds no more than one.
-const REPLACING_ADDR: &str = "127.0.0.1:2230";
-const REPLACING_PORTS: RangeInclusive<u16> = 2231..=2232;
-
-/// A server whose passive range holds one port, for the test that ends a session holding it.
-const CLOSING_ADDR: &str = "127.0.0.1:2233";
-const CLOSING_PORTS: RangeInclusive<u16> = 2234..=2234;
-
-/// A server closing a session idle for a second, with a passive range of two ports, for the test whose
-/// client reads no reply.
-const DEAF_ADDR: &str = "127.0.0.1:2235";
-const DEAF_PORTS: RangeInclusive<u16> = 2236..=2237;
-const DEAF_IDLE_SECS: u64 = 1;
 
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-async fn run(addr: &'static str, passive_ports: RangeInclusive<u16>, idle_session_secs: Option<u64>) {
-    let root = std::env::temp_dir();
-    let mut builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap()))
-        .authenticator(Arc::new(TestAuthenticator {}))
-        .greeting("Welcome test")
-        .passive_ports(passive_ports);
-    if let Some(secs) = idle_session_secs {
-        builder = builder.idle_session_timeout(secs);
-    }
-    let server = builder.build().unwrap();
-    server.listen(addr).await.unwrap();
+/// The settings a test's server differs in.
+#[derive(Clone)]
+struct Settings {
+    passive_ports: RangeInclusive<u16>,
+    idle_session_secs: Option<u64>,
 }
 
-/// Starts the servers once, on a multi-threaded runtime of their own, so that they outlive the test that
-/// starts them.
-fn initialize() {
-    static SERVERS: Once = Once::new();
-    SERVERS.call_once(|| {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        std::thread::spawn(move || {
-            runtime.block_on(async {
-                tokio::join!(
-                    run(REPLACING_ADDR, REPLACING_PORTS, None),
-                    run(CLOSING_ADDR, CLOSING_PORTS, None),
-                    run(DEAF_ADDR, DEAF_PORTS, Some(DEAF_IDLE_SECS)),
-                );
-            })
-        });
-    });
-}
-
-async fn connect(addr: &str) -> TcpStream {
-    let mut connected = TcpStream::connect(addr).await;
-    for _ in 0..3 {
-        if connected.is_ok() {
-            break;
+impl Settings {
+    fn passive_ports(passive_ports: RangeInclusive<u16>) -> Self {
+        Settings {
+            passive_ports,
+            idle_session_secs: None,
         }
-        tokio::time::sleep(Duration::new(1, 0)).await;
-        connected = TcpStream::connect(addr).await;
     }
-    connected.unwrap_or_else(|err| panic!("could not connect to the test server: {err}"))
+}
+
+/// Starts a server for the calling test, in its runtime, and returns its control address. The server
+/// serves each control connection as `listen` does in the legacy listener mode.
+async fn serve(settings: Settings) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let settings = settings.clone();
+            let root = std::env::temp_dir();
+            let mut builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap()))
+                .authenticator(Arc::new(TestAuthenticator {}))
+                .greeting("Welcome test")
+                .passive_ports(settings.passive_ports);
+            if let Some(secs) = settings.idle_session_secs {
+                builder = builder.idle_session_timeout(secs);
+            }
+            tokio::spawn(builder.build().unwrap().service(stream));
+        }
+    });
+    addr
 }
 
 /// A logged-in control connection that reads replies a line at a time.
@@ -85,8 +70,8 @@ struct Client {
 }
 
 impl Client {
-    async fn login(addr: &str) -> Client {
-        Client::login_on(connect(addr).await).await
+    async fn login(addr: SocketAddr) -> Client {
+        Client::login_on(TcpStream::connect(addr).await.unwrap()).await
     }
 
     async fn login_on(stream: TcpStream) -> Client {
@@ -142,8 +127,8 @@ async fn assert_refused(port: u16) {
 // connection to a replaced port is refused, and a second session still gets the other port.
 #[tokio::test(flavor = "current_thread")]
 async fn a_session_holds_one_passive_port_however_many_pasv_it_sends() {
-    initialize();
-    let mut client = Client::login(REPLACING_ADDR).await;
+    let addr = serve(Settings::passive_ports(2231..=2232)).await;
+    let mut client = Client::login(addr).await;
 
     let mut ports = Vec::new();
     for _ in 0..10 {
@@ -154,7 +139,7 @@ async fn a_session_holds_one_passive_port_however_many_pasv_it_sends() {
         assert_refused(port).await;
     }
 
-    let mut other = Client::login(REPLACING_ADDR).await;
+    let mut other = Client::login(addr).await;
     assert_ne!(other.pasv().await.port(), last);
 }
 
@@ -162,8 +147,8 @@ async fn a_session_holds_one_passive_port_however_many_pasv_it_sends() {
 // control connection, rather than waiting for its client until the accept timeout runs out.
 #[tokio::test(flavor = "current_thread")]
 async fn a_passive_port_closes_with_its_session() {
-    initialize();
-    let mut client = Client::login(CLOSING_ADDR).await;
+    let addr = serve(Settings::passive_ports(2234..=2234)).await;
+    let mut client = Client::login(addr).await;
 
     let port = client.pasv().await.port();
     client.command("QUIT", "221 Bye!").await;
@@ -181,28 +166,24 @@ async fn a_passive_port_closes_with_its_session() {
 // finds reset, and the session's port with it, so neither port of the range listens any more.
 #[tokio::test(flavor = "current_thread")]
 async fn a_client_that_reads_no_reply_cannot_hold_a_passive_port() {
-    initialize();
+    const PORTS: RangeInclusive<u16> = 2236..=2237;
+    const IDLE_SECS: u64 = 1;
+    let addr = serve(Settings {
+        passive_ports: PORTS,
+        idle_session_secs: Some(IDLE_SECS),
+    })
+    .await;
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
-    let mut connected = socket.connect(DEAF_ADDR.parse().unwrap()).await;
-    for _ in 0..3 {
-        if connected.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::new(1, 0)).await;
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(4096).unwrap();
-        connected = socket.connect(DEAF_ADDR.parse().unwrap()).await;
-    }
-    let client = Client::login_on(connected.unwrap()).await;
+    let client = Client::login_on(socket.connect(addr).await.unwrap()).await;
 
     let Client { replies, mut commands } = client;
     let pasvs = "PASV\r\n".repeat(1000);
     let flood = tokio::spawn(async move { while commands.write_all(pasvs.as_bytes()).await.is_ok() {} });
-    let bound = Duration::from_secs(DEAF_IDLE_SECS) + PATIENCE;
+    let bound = Duration::from_secs(IDLE_SECS) + PATIENCE;
     let ended = tokio::time::timeout(bound, flood).await;
     ended.expect("the server kept the control connection of a client that reads no reply").unwrap();
-    for port in DEAF_PORTS {
+    for port in PORTS {
         assert_refused(port).await;
     }
     drop(replies);
