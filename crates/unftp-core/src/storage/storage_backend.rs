@@ -426,10 +426,13 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
 /// Maps an I/O error to the storage error the client is answered with.
 ///
 /// An I/O error that carries a storage error, as `std::io::Error::other(error)` makes one, becomes
-/// that storage error, with its kind and its [reply text](Error::with_reply_text): a backend whose
-/// reader or writer must fail with an I/O error (the reader [`get`](StorageBackend::get) returns, the
-/// listing [`nlst`](StorageBackend::nlst) returns) refuses that way, and the client sees the same
-/// reply as when the backend returns the storage error itself.
+/// that storage error, with its kind and its [reply text](Error::with_reply_text): the reader
+/// [`get`](StorageBackend::get) returns, which can only fail with an I/O error, refuses that way, and
+/// the client sees the same reply as when the backend returns the storage error itself.
+///
+/// The listing [`nlst`](StorageBackend::nlst) returns is not answered through this conversion: a
+/// storage error carried in its I/O error is answered the same way, but any other failure is `550`
+/// rather than mapped by its kind.
 ///
 /// Any other I/O error is mapped by its kind: the permanent failures to their `5xx` kinds, the rest,
 /// taken to be retryable, to [`ErrorKind::LocalError`] or, for a connection that was cut,
