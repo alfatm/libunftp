@@ -1,0 +1,225 @@
+#![allow(missing_docs)]
+
+//! The data connection's protection level and working directory, as the client sets them with `PROT`
+//! (RFC 2228) and `CWD` (RFC 959) around the commands that set up a data connection and transfer over it.
+
+use libunftp::ServerBuilder;
+use libunftp::options::{ActivePassiveMode, FtpsRequired};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+use rustls::{ClientConfig, RootCertStore};
+use std::net::SocketAddr;
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use unftp_sbe_fs::Filesystem;
+
+const CERTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/server.pem");
+const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/server.key");
+const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.pem");
+
+/// Each test runs a server of its own, on an address no other test uses: a test process runs one test, and
+/// a server another process runs ends with that process. These servers require TLS on the control and the
+/// data channels, as an FTPS-only install sets them up.
+const EPSV_REFUSED_ADDR: &str = "127.0.0.1:2190";
+const PROT_C_ADDR: &str = "127.0.0.1:2197";
+const PROT_P_EPSV_ADDR: &str = "127.0.0.1:2198";
+
+/// How long a test waits for a reply or an event before it fails.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What the file `f` holds in the directories `a` and `b` of the servers' root.
+const IN_A: &str = "the file in a";
+const IN_B: &str = "the file in b";
+
+/// The servers' root, the same for every test process.
+fn root() -> PathBuf {
+    std::env::temp_dir().join("libunftp-data-tls")
+}
+
+/// Writes `content` to `dir/f`, through a rename, so that a server another test process runs never reads
+/// the file half written.
+fn put_file(dir: &str, content: &str) {
+    let dir = root().join(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scratch = dir.join(format!("f.{}", std::process::id()));
+    std::fs::write(&scratch, content).unwrap();
+    std::fs::rename(scratch, dir.join("f")).unwrap();
+}
+
+/// Starts a server at `addr`, on a runtime of its own that outlives the test that starts it.
+fn serve(addr: &'static str, required: bool, passive_ports: Option<RangeInclusive<u16>>) {
+    static FILES: Once = Once::new();
+    FILES.call_once(|| {
+        put_file("a", IN_A);
+        put_file("b", IN_B);
+    });
+    let mut builder = ServerBuilder::new(Box::new(|| Filesystem::new(root()).unwrap()))
+        .greeting("Welcome test")
+        .ftps(CERTS, KEY)
+        .active_passive_mode(ActivePassiveMode::ActiveAndPassive);
+    if required {
+        builder = builder.ftps_required(FtpsRequired::All, FtpsRequired::All);
+    }
+    if let Some(ports) = passive_ports {
+        builder = builder.passive_ports(ports);
+    }
+    let server = builder.build().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    std::thread::spawn(move || runtime.block_on(server.listen(addr)).unwrap());
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+fn tls_connector() -> TlsConnector {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(CA).unwrap() {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+}
+
+async fn tls(stream: TcpStream) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let handshake = tls_connector().connect(ServerName::try_from("localhost").unwrap(), stream);
+    tokio::time::timeout(PATIENCE, handshake).await.expect("no TLS handshake in time").unwrap()
+}
+
+async fn read_to_end(mut stream: impl AsyncRead + Unpin) -> String {
+    let mut content = String::new();
+    let read = tokio::time::timeout(PATIENCE, stream.read_to_string(&mut content)).await;
+    read.expect("the data connection did not end in time").unwrap();
+    content
+}
+
+/// A logged-in control connection that reads replies a line at a time.
+struct Client {
+    control: BufReader<Box<dyn Stream>>,
+    server: SocketAddr,
+}
+
+impl Client {
+    async fn connect(addr: &str) -> (TcpStream, SocketAddr) {
+        let mut connected = TcpStream::connect(addr).await;
+        let deadline = Instant::now() + PATIENCE;
+        while connected.is_err() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            connected = TcpStream::connect(addr).await;
+        }
+        let stream = connected.unwrap_or_else(|err| panic!("could not connect to the test server: {err}"));
+        let server = stream.peer_addr().unwrap();
+        (stream, server)
+    }
+
+    /// Secures the control connection with `AUTH TLS`, then logs in.
+    async fn login_over_tls(addr: &str) -> Client {
+        let (stream, server) = Client::connect(addr).await;
+        let mut plain = BufReader::new(stream);
+        assert_eq!(read_reply(&mut plain).await, "220 Welcome test");
+        plain.write_all(b"AUTH TLS\r\n").await.unwrap();
+        assert_eq!(read_reply(&mut plain).await, "234 Upgrading to TLS");
+        // Nothing follows the 234 until the handshake, so the reader holds nothing more.
+        let mut client = Client {
+            control: BufReader::new(Box::new(tls(plain.into_inner()).await)),
+            server,
+        };
+        client.log_in().await;
+        client
+    }
+
+    async fn log_in(&mut self) {
+        self.command("USER test", "331 Password Required").await;
+        self.command("PASS test", "230 User logged in, proceed").await;
+        self.command("PBSZ 0", "200 OK").await;
+    }
+
+    async fn send(&mut self, command: &str) {
+        self.control.write_all(format!("{command}\r\n").as_bytes()).await.unwrap();
+        self.control.flush().await.unwrap();
+    }
+
+    /// The next reply line, without its line break.
+    async fn reply(&mut self) -> String {
+        read_reply(&mut self.control).await
+    }
+
+    async fn command(&mut self, command: &str, expected: &str) {
+        self.send(command).await;
+        assert_eq!(self.reply().await, expected, "reply to {command}");
+    }
+
+    /// Sends PASV and returns the address its reply names.
+    async fn pasv(&mut self) -> SocketAddr {
+        self.send("PASV").await;
+        let reply = self.reply().await;
+        assert!(reply.starts_with("227 Entering Passive Mode"), "unexpected reply {reply:?}");
+        let body = reply.split_once('(').and_then(|(_, rest)| rest.split_once(')')).unwrap().0;
+        let nums: Vec<u16> = body.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        SocketAddr::new(self.server.ip(), nums[4] * 256 + nums[5])
+    }
+
+    /// Sends EPSV and returns the address its reply names (RFC 2428, section 3).
+    async fn epsv(&mut self) -> SocketAddr {
+        self.send("EPSV").await;
+        let reply = self.reply().await;
+        assert!(reply.starts_with("229 Entering Extended Passive Mode"), "unexpected reply {reply:?}");
+        let port = reply.split("|||").nth(1).and_then(|rest| rest.split('|').next()).unwrap().parse().unwrap();
+        SocketAddr::new(self.server.ip(), port)
+    }
+}
+
+/// The next reply line on `control`, without its line break.
+async fn read_reply(control: &mut (impl AsyncBufReadExt + Unpin)) -> String {
+    let mut line = String::new();
+    let read = tokio::time::timeout(PATIENCE, control.read_line(&mut line)).await;
+    read.expect("no reply in time").unwrap();
+    line.trim_end_matches("\r\n").to_owned()
+}
+
+
+// With TLS required on the data channel, no command sets up a data connection while PROT P is not in
+// force: EPSV and PORT are refused as PASV is, with 534 "Request denied for policy reasons" (RFC 2228,
+// section 3), so that no transfer runs over a plain data connection.
+#[tokio::test(flavor = "current_thread")]
+async fn epsv_and_port_without_prot_p_are_refused_where_data_tls_is_required() {
+    serve(EPSV_REFUSED_ADDR, true, None);
+    let mut client = Client::login_over_tls(EPSV_REFUSED_ADDR).await;
+    let refused = "534 A TLS connection is required on the data channel";
+    client.command("EPSV", refused).await;
+    client.command("PORT 127,0,0,1,4,1", refused).await;
+    client.command("PASV", refused).await;
+    client.command("RETR /a/f", refused).await;
+}
+
+// With TLS required on the data channel, the client cannot lower the protection level once PROT P is in
+// force: PROT C is refused with 534, as CCC is on the control channel. A data connection the client opens
+// after it is secured, and the transfer runs over TLS.
+#[tokio::test(flavor = "current_thread")]
+async fn prot_c_after_pasv_is_refused_where_data_tls_is_required() {
+    serve(PROT_C_ADDR, true, None);
+    let mut client = Client::login_over_tls(PROT_C_ADDR).await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    let addr = client.pasv().await;
+    client.command("PROT C", "534 Cannot downgrade the data channel, TLS enforced.").await;
+    let data = TcpStream::connect(addr).await.unwrap();
+    client.command("RETR /a/f", "150 Sending data").await;
+    assert_eq!(read_to_end(tls(data).await).await, IN_A);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// The FTPS-only path itself: PROT P, then EPSV, carries a download over TLS.
+#[tokio::test(flavor = "current_thread")]
+async fn prot_p_and_epsv_carry_a_download_where_data_tls_is_required() {
+    serve(PROT_P_EPSV_ADDR, true, None);
+    let mut client = Client::login_over_tls(PROT_P_EPSV_ADDR).await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    let addr = client.epsv().await;
+    client.command("RETR /a/f", "150 Sending data").await;
+    let data = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(read_to_end(tls(data).await).await, IN_A);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}

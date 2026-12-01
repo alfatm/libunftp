@@ -2,6 +2,11 @@
 
 ### Unreleased
 
+- libunftp: With FTPS required on the data channel, refuse `EPSV` and `PORT` without `PROT P` with `534`, as `PASV`
+  was, and refuse `RETR`, `STOR`, `STOU`, `APPE`, `LIST`, `NLST` and `MLSD` with `534` whenever `PROT P` is not in
+  force. `PROT C` is refused with `534` too (RFC 2228 lists it for a policy refusal), as `CCC` is on the control
+  channel. A client could move data in the clear through `EPSV` or `PORT`, or with `PROT C` sent between `PASV` and
+  opening the data connection.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's

@@ -468,6 +468,9 @@ where
     }
 
     /// Configures whether client connections may use plaintext mode or not.
+    ///
+    /// With [`FtpsRequired::All`](crate::options::FtpsRequired::All) for the data channel, `PROT C` is
+    /// refused, and so are `PASV`, `EPSV`, `PORT` and the transfer commands unless `PROT P` is in force.
     pub fn ftps_required<R>(mut self, for_control_chan: R, for_data_chan: R) -> Self
     where
         R: Into<FtpsRequired>,
