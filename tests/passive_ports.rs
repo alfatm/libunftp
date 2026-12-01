@@ -13,6 +13,7 @@ pub mod common;
 
 use common::TestAuthenticator;
 use libunftp::ServerBuilder;
+use libunftp::options::ActivePassiveMode;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -44,7 +45,8 @@ impl Settings {
 }
 
 /// Starts a server for the calling test, in its runtime, and returns its control address. The server
-/// serves each control connection as `listen` does in the legacy listener mode.
+/// serves each control connection as `listen` does in the legacy listener mode, with active mode enabled
+/// beside passive mode.
 async fn serve(settings: Settings) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -55,6 +57,7 @@ async fn serve(settings: Settings) -> SocketAddr {
             let mut builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap()))
                 .authenticator(Arc::new(TestAuthenticator {}))
                 .greeting("Welcome test")
+                .active_passive_mode(ActivePassiveMode::ActiveAndPassive)
                 .passive_ports(settings.passive_ports);
             if let Some(secs) = settings.idle_session_secs {
                 builder = builder.idle_session_timeout(secs);
@@ -172,6 +175,27 @@ async fn a_range_of_one_port_serves_a_sessions_second_pasv() {
     assert_eq!(client.reply().await, "226 Successfully sent");
     std::fs::remove_file(&file).unwrap();
     assert_eq!(received, CONTENT);
+}
+
+// The PORT that sets up the next data connection closes the passive port the PASV before it opened, as a
+// PASV does: a connection to that port is refused, and the server connects to the address the PORT names.
+#[tokio::test(flavor = "current_thread")]
+async fn a_port_after_a_pasv_closes_the_passive_port() {
+    let addr = serve(Settings::passive_ports(2240..=2240)).await;
+    let mut client = Client::login(addr).await;
+    let active = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let active_port = active.local_addr().unwrap().port();
+
+    let passive_port = client.pasv().await.port();
+    client
+        .command(
+            &format!("PORT 127,0,0,1,{},{}", active_port >> 8, active_port & 0xff),
+            "200 PORT command successful",
+        )
+        .await;
+    assert_refused(passive_port).await;
+    let accepted = tokio::time::timeout(PATIENCE, active.accept()).await;
+    accepted.expect("the server did not connect to the PORT address in time").unwrap();
 }
 
 // A session's passive port is closed as the session ends, before the client reads the end of its

@@ -272,6 +272,26 @@ mod tests {
         assert!(matches!(err.kind(), ControlChanErrorKind::CommandLineTooLong));
     }
 
+    // A '\r' that is the last byte read may start the line ending, so it is not counted while the '\n'
+    // after it is still to come: a text of the limit whose CRLF is split across two reads is accepted,
+    // and one a byte over the limit is refused at the first read already.
+    #[test]
+    fn decode_accepts_a_text_of_the_limit_whose_line_ending_is_split_across_reads() {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::from(&dele_of_length(MAX_LINE_LENGTH)[..]);
+        buf.extend_from_slice(b"\r");
+        assert!(codec.decode(&mut buf).unwrap().is_none(), "the line is not ended yet");
+        buf.extend_from_slice(b"\n");
+        let path = "a".repeat(MAX_LINE_LENGTH - "DELE ".len());
+        assert_eq!(codec.decode(&mut buf).unwrap().expect("a whole line").unwrap(), Command::Dele { path });
+
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::from(&dele_of_length(MAX_LINE_LENGTH + 1)[..]);
+        buf.extend_from_slice(b"\r");
+        let err = codec.decode(&mut buf).unwrap_err();
+        assert!(matches!(err.kind(), ControlChanErrorKind::CommandLineTooLong));
+    }
+
     fn decode_one(bytes: &[u8]) -> Command {
         let mut codec = FtpCodec::new();
         let mut buf = BytesMut::from(bytes);
