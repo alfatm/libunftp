@@ -158,13 +158,14 @@
   source, counts as a stall. A `RETR`, `LIST`, `NLST` or `MLSD` that stalls, under TLS too, is answered
   `426 Data connection stalled; transfer aborted` and its data connection closed at once. A `STOR`, `APPE` or
   `STOU` that stalls has its data connection closed at the backend's next read, which fails, and gets the same
-  `426` once the backend returns, whatever it makes of the failure; one whose backend reads no more, as when it
-  has read to EOF and is storing the file, keeps its result. A download whose client stopped reading, or an
+  `426` once the backend returns, whatever it makes of the failure. An upload stops counting once the backend has
+  read it to EOF: the time the backend then takes to store it is no stall, however long, and only `ABOR` or the
+  end of the session cuts it short. A download whose client stopped reading, or an
   upload whose client sent nothing, held the transfer, and the session, open for good, since a transfer in
   progress holds off the idle session timeout.
 - unftp-core: Document that a stalled transfer's reads in `StorageBackend::put`, and writes in `get_into`, fail
-  with `TimedOut`, that the time the backend spends without reading or writing counts toward the stall, and that
-  the server answers it with `426` whatever the backend returns.
+  with `TimedOut`, that the time the backend spends without reading or writing counts toward the stall until `put`
+  has read `input` to EOF, and that the server answers it with `426` whatever the backend returns.
 - unftp-core: Add `Error::with_reply_text`, the text of the reply a storage error is answered with; the reply code
   stays its kind's. Every storage error was answered with its kind's fixed text, so a backend could not say why it
   refused: a file another client holds locked read `File not found`, without the holder. A control character in the

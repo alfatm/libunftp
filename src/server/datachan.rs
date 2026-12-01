@@ -11,7 +11,7 @@ use crate::{
 use crate::server::chancomms::{AbortSubscription, DataChanCmd, QueuedCommand};
 use crate::server::ftpserver::options::{DEFAULT_DATA_STALL_TIMEOUT, DEFAULT_FTPS_DATA_HANDSHAKE_TIMEOUT, DEFAULT_PASSIVE_ACCEPT_TIMEOUT};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{path::PathBuf, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -157,7 +157,9 @@ impl Cut {
 
 /// Watches a data connection for a stall: no byte moved on it, in either direction, for `timeout`. The
 /// reader or writer the storage backend uses records each byte that moves; the time the backend itself
-/// takes, such as to build a listing before it sends any of it, counts as a stall too.
+/// takes, such as to build a listing before it sends any of it, counts as a stall too. An upload's reader
+/// stops the watch once it reaches EOF: the data connection has delivered all it will, and the time the
+/// backend then takes to store the upload is no stall of the data connection's.
 #[derive(Clone)]
 struct StallWatch(Arc<StallState>);
 
@@ -165,6 +167,8 @@ struct StallState {
     start: tokio::time::Instant,
     /// When a byte last moved, in milliseconds since `start`.
     moved: AtomicU64,
+    /// Set once the data connection has reached its end, after which it never stalls.
+    ended: AtomicBool,
     timeout: Duration,
 }
 
@@ -174,6 +178,7 @@ impl StallWatch {
         StallWatch(Arc::new(StallState {
             start: tokio::time::Instant::now(),
             moved: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
             timeout,
         }))
     }
@@ -188,9 +193,17 @@ impl StallWatch {
         self.0.moved.fetch_max(elapsed, Ordering::Relaxed);
     }
 
-    /// When the data connection stalls if no byte moves before then; `None` if never, a timeout beyond
-    /// what the clock counts.
+    /// Records that the data connection has reached its end: no byte is to move on it any more.
+    fn ended(&self) {
+        self.0.ended.store(true, Ordering::Relaxed);
+    }
+
+    /// When the data connection stalls if no byte moves before then; `None` if never: once it has ended,
+    /// or for a timeout beyond what the clock counts.
     fn deadline(&self) -> Option<tokio::time::Instant> {
+        if self.0.ended.load(Ordering::Relaxed) {
+            return None;
+        }
         let moved = self.0.start.checked_add(Duration::from_millis(self.0.moved.load(Ordering::Relaxed)));
         moved.and_then(|moved| moved.checked_add(self.0.timeout))
     }
@@ -220,7 +233,8 @@ enum CutShort<T> {
 /// Once the transfer is cut short, the next read closes the data connection and fails, as does every read
 /// after it, rather than reaching EOF, so that a backend can tell an unfinished upload from a finished one:
 /// with [`std::io::ErrorKind::ConnectionAborted`] after ABOR, with [`std::io::ErrorKind::TimedOut`] after
-/// a stall. `cut` tells if a read failed that way, and why. Each read that returns bytes tells `stall`.
+/// a stall. `cut` tells if a read failed that way, and why. Each read that returns bytes tells `stall`, and
+/// so does the read that reaches EOF, which ends the stall watch.
 struct AbortableReader<R> {
     reader: CutShort<R>,
     cut_rx: Option<oneshot::Receiver<Cut>>,
@@ -254,10 +268,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
         }
         match &mut this.reader {
             CutShort::Open(reader) => {
-                let before = buf.filled().len();
+                let (before, room) = (buf.filled().len(), buf.remaining() > 0);
                 let polled = Pin::new(reader).poll_read(cx, buf);
                 if buf.filled().len() > before {
                     this.stall.moved();
+                } else if room && matches!(polled, Poll::Ready(Ok(()))) {
+                    this.stall.ended();
                 }
                 polled
             }

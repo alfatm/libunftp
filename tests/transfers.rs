@@ -2138,6 +2138,30 @@ async fn a_slow_upload_that_keeps_moving_is_not_cut_short() {
     assert_eq!(client.reply().await, "226 File successfully written");
 }
 
+// A stall is the data connection's: once the client has sent the whole upload and closed the data
+// connection, the time the backend takes to store it is no stall, however long. The backend here commits
+// for longer than the stall timeout and the grace after it together, and nothing cuts the commit short:
+// a stall would wake it, which the probe reports, and then cancel it. The upload ends 226.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_the_backend_commits_past_the_stall_timeout_gets_226() {
+    initialize();
+    let mut client = Client::login_to(STALLING_ADDR).await;
+    let name = format!("{HELD}-slow-commit.txt");
+    let (mut seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"complete").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    assert_eq!(next(&mut seen).await, Seen::Ended(Ok(8)));
+    let disturbed = tokio::time::timeout(STALL * 2 + ABORTED_CALL_GRACE, seen.recv()).await;
+    assert!(disturbed.is_err(), "the commit was disturbed: {disturbed:?}");
+    release.send(()).expect("the commit was cancelled");
+    assert_eq!(client.reply().await, "226 File successfully written");
+}
+
 // A download whose client reads slowly but steadily is not cut short either: the client takes a megabyte
 // at a time, pausing a tenth of the stall timeout in between, so the server, its socket buffers full,
 // writes on for three times the stall timeout.

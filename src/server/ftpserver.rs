@@ -680,15 +680,16 @@ where
     ///
     /// The clock starts once the data connection is open, after its TLS handshake under `PROT P`, and
     /// restarts with each write of the storage backend that takes bytes, or each of its reads that
-    /// returns some; the time the backend takes without writing or reading, such as to build a listing,
-    /// to open a remote source, or to store what it read, counts too.
+    /// returns some; the time the backend takes without writing or reading, such as to build a listing
+    /// or to open a remote source, counts too. An upload's clock stops once the backend has read it to
+    /// EOF: the time the backend then takes to store it is no stall, however long.
     ///
     /// A download or a listing that stalls is answered `426 Data connection stalled; transfer aborted`
     /// and its data connection closed at once; the backend's writes fail with
     /// [`std::io::ErrorKind::TimedOut`] from then on. An upload that stalls has its data connection
     /// closed at the backend's next read, which fails so, as does every read after it, and is answered
-    /// the same `426` once the backend returns, whatever it makes of the failure. An upload whose backend
-    /// reads no more after the stall, as one that has read to EOF and is storing it, keeps its result.
+    /// the same `426` once the backend returns, whatever it makes of the failure, or once it has been
+    /// cancelled, 5 seconds after the stall.
     ///
     /// A transfer in progress holds off the [idle session timeout](Self::idle_session_timeout), so without
     /// this bound a client that stopped reading a download kept its session open for good.

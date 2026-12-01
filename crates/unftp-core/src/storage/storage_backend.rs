@@ -394,9 +394,9 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     /// socket's buffer. The transfer did not finish, as after `ABOR`, and what was received may be kept
     /// or discarded alike: every later read fails with `TimedOut`, and the server answers the upload
     /// with `426` whatever `put` returns. The server tells `input` of the stall only, so the data
-    /// connection closes at the next read, and the `426` waits for `put` to return. A `put` that reads
-    /// no more after the stall, as one that has read to EOF and is finishing its write, keeps its
-    /// result: the server answers it by what `put` returns.
+    /// connection closes at the next read, and the `426` waits for `put` to return. The clock stops
+    /// once `input` has reached EOF: the time `put` then takes to finish its write is no stall,
+    /// however long, and the server answers it by what `put` returns.
     ///
     /// A read that fails otherwise, as when the connection is reset, carries the data connection's
     /// error; return an error then, and the server answers with its kind's reply.
