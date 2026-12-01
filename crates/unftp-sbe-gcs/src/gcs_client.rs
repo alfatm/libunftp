@@ -464,16 +464,29 @@ impl TokenSource {
         Ok(token.value)
     }
 
+    // A failure to get a token says nothing about the object, so it is never `PermanentFileNotAvailable`:
+    // APPE takes that kind from `metadata` for a missing object and uploads from offset 0, which replaces
+    // the object once a later token fetch works. A transport failure is transient, as in `http_raw`; any
+    // other failure (a refused grant, a bad key, an unreadable answer) is a local error.
     async fn fetch_token(&self) -> Result<Token, Error> {
         match &self.auth {
             AuthMethod::ServiceAccountKey(_) => {
-                let key = self.auth.to_service_account_key()?;
+                let key = self.auth.to_service_account_key().map_err(|e| Error::new(ErrorKind::LocalError, e))?;
                 let cb: CustomHyperClientBuilder<HttpsConnector<HttpConnector>> = self.client_body.clone().into();
-                let auth = ServiceAccountAuthenticator::with_client(key, cb).build().await?;
+                let auth = ServiceAccountAuthenticator::with_client(key, cb)
+                    .build()
+                    .await
+                    .map_err(|e| Error::new(ErrorKind::LocalError, e))?;
 
                 auth.token(&["https://www.googleapis.com/auth/devstorage.read_write"])
                     .map_ok(|t| t.into())
-                    .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, e))
+                    .map_err(|e| {
+                        let kind = match e {
+                            yup_oauth2::Error::HttpError(_) | yup_oauth2::Error::HttpClientError(_) => ErrorKind::TransientFileNotAvailable,
+                            _ => ErrorKind::LocalError,
+                        };
+                        Error::new(kind, e)
+                    })
                     .await
             }
             AuthMethod::WorkloadIdentity(service) => workload_identity::request_token(service.clone(), self.client_empty.clone())

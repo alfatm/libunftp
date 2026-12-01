@@ -11,6 +11,11 @@
   its next command. The same holds for a `Reply` from a custom `SITE` handler and any other reply text: a line break
   inside it is no longer sent; a reply of several lines is a `Reply::MultiLine` with one item per line. A greeting
   with a CR or LF in it is refused by `ServerBuilder::build`, as `help_text` already was.
+- unftp-sbe-gcs: Report a failure to get an access token, by service account key or by Workload Identity, as
+  `450` when the token endpoint cannot be reached and `451` otherwise, never as `550` "file not available". `APPE`
+  takes that reply from `metadata` for a missing object and uploads from offset 0, so a token fetch that failed
+  there and worked for the upload replaced the object with the appended bytes alone. Only a `404` from GCS for the
+  object now reads as a missing file.
 - libunftp: With FTPS required on the data channel, refuse `EPSV` and `PORT` without `PROT P` with `534`, as `PASV`
   was, and refuse `RETR`, `STOR`, `STOU`, `APPE`, `LIST`, `NLST` and `MLSD` whenever `PROT P` is not in force, with
   `521` "data connection cannot be opened with this PROT setting" (RFC 4217, section 10.2), the new

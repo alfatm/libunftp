@@ -244,4 +244,117 @@ mod tests {
         assert_eq!(refused.kind(), ErrorKind::CommandNotImplemented);
         assert_eq!(refused.reply_text(), Some("Cannot write at an offset into a Google Cloud Storage object"));
     }
+
+    // Answers every HTTP request made to the returned address with `status` and an empty body.
+    async fn answer_every_request_with(status: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // Read the whole request first: closing a socket with unread bytes resets the connection,
+                    // which the client would see as a transport failure rather than as this answer.
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request_is_whole(&request) {
+                        let read = stream.read(&mut chunk).await.unwrap();
+                        assert!(read > 0, "the client closed the connection before the request was whole");
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                });
+            }
+        });
+        addr
+    }
+
+    fn request_is_whole(request: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(request);
+        let Some(head_len) = text.find("\r\n\r\n") else {
+            return false;
+        };
+        let body_len = text[..head_len]
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+        request.len() >= head_len + 4 + body_len
+    }
+
+    // A fresh RSA key as a PKCS#8 PEM. It is made at run time rather than kept in the repository, where
+    // secret scanners flag any PEM private key, and a key once committed stays in history for good. The PEM
+    // label is spliced in, so the source holds no BEGIN line those scanners would match either.
+    fn throwaway_rsa_key_pem() -> String {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
+        use base64::Engine;
+
+        const LABEL: &str = "PRIVATE KEY";
+        let key = KeyPair::generate(KeySize::Rsa2048).unwrap();
+        let der: Pkcs8V1Der = key.as_der().unwrap();
+        let body = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+        let mut pem = format!("-----BEGIN {LABEL}-----\n");
+        for line in body.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {LABEL}-----\n"));
+        pem
+    }
+
+    // A service account key whose token requests go to `token_endpoint`. The private key is a throwaway
+    // made for this test only: the token request has to be signed before it is sent.
+    fn service_account_key(token_endpoint: std::net::SocketAddr) -> AuthMethod {
+        let key = serde_json::json!({
+            "type": "service_account",
+            "client_email": "unftp-test@example.iam.gserviceaccount.com",
+            "private_key": throwaway_rsa_key_pem(),
+            "token_uri": format!("http://{token_endpoint}/token"),
+        });
+        AuthMethod::ServiceAccountKey(serde_json::to_vec(&key).unwrap())
+    }
+
+    // APPE uploads from offset 0 when `metadata` answers `PermanentFileNotAvailable`, so that kind is for an
+    // object GCS answers 404 for, and for nothing else.
+    #[tokio::test]
+    async fn an_object_gcs_answers_404_for_is_not_available() {
+        let gcs = answer_every_request_with("404 Not Found").await;
+        let storage = CloudStorage::with_api_base(format!("http://{gcs}"), String::from("bucket"), PathBuf::new(), AuthMethod::None);
+
+        let missing = storage.metadata(&DefaultUser, "missing.txt").await.unwrap_err();
+
+        assert_eq!(missing.kind(), ErrorKind::PermanentFileNotAvailable);
+    }
+
+    // A failed token fetch says nothing about the object. Read as a missing object, it had APPE upload the
+    // appended bytes from offset 0 once a later fetch worked, replacing the object. The token endpoint here
+    // answers 404, as GCS would for the object: only the object's 404 means a missing object.
+    #[tokio::test]
+    async fn a_refused_token_fetch_is_not_a_missing_object() {
+        let server = answer_every_request_with("404 Not Found").await;
+        let storage = CloudStorage::with_api_base(format!("http://{server}"), String::from("bucket"), PathBuf::new(), service_account_key(server));
+
+        let refused = storage.metadata(&DefaultUser, "kept.txt").await.unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::LocalError, "{refused:?}");
+    }
+
+    // A token endpoint that cannot be reached is a transient failure, as GCS itself unreachable is.
+    #[tokio::test]
+    async fn an_unreachable_token_endpoint_is_transient() {
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let gcs = answer_every_request_with("404 Not Found").await;
+        let storage = CloudStorage::with_api_base(format!("http://{gcs}"), String::from("bucket"), PathBuf::new(), service_account_key(closed));
+
+        let refused = storage.metadata(&DefaultUser, "kept.txt").await.unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::TransientFileNotAvailable, "{refused:?}");
+    }
 }

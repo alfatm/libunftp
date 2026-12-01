@@ -22,6 +22,9 @@ const METADATA_HOST: &str = "metadata.google.internal";
 // `github.com/Cloudinvoke/libunftp v{package_version}`
 const USER_AGENT: &str = concat!("github.com/Cloudinvoke/libunftp v", env!("CARGO_PKG_VERSION"));
 
+// No failure here is `PermanentFileNotAvailable`: it would read as a missing object, and APPE would then
+// upload from offset 0 and replace the object. A transport failure is transient, as for a request to GCS;
+// the rest are local errors.
 pub(super) async fn request_token(service: Option<String>, client: HttpClientEmpty) -> Result<TokenResponse, Error> {
     // Does same as curl -s -HMetadata-Flavor:Google http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token
     let suffix = format!("instance/service-accounts/{}/token", service.unwrap_or_else(|| "default".to_string()));
@@ -35,9 +38,9 @@ pub(super) async fn request_token(service: Option<String>, client: HttpClientEmp
         .header(header::USER_AGENT, USER_AGENT)
         .method(Method::GET)
         .body(Empty::<Bytes>::new())
-        .map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, e))?;
+        .map_err(|e| Error::new(ErrorKind::LocalError, e))?;
 
-    let response = client.request(request).await.map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, e))?;
+    let response = client.request(request).await.map_err(|e| Error::new(ErrorKind::TransientFileNotAvailable, e))?;
 
     let body = BodyExt::collect(response.into_body())
         .await
@@ -45,7 +48,7 @@ pub(super) async fn request_token(service: Option<String>, client: HttpClientEmp
         .to_bytes();
 
     let unmarshall_result: serde_json::Result<TokenResponse> = serde_json::from_slice(&body);
-    unmarshall_result.map_err(|e| Error::new(ErrorKind::PermanentFileNotAvailable, e))
+    unmarshall_result.map_err(|e| Error::new(ErrorKind::LocalError, e))
 }
 
 // Example:
@@ -62,4 +65,25 @@ pub(super) struct TokenResponse {
     pub(super) token_type: String,
     pub(super) access_token: String,
     pub(super) expires_in: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper_rustls::HttpsConnectorBuilder;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
+    // A metadata server that cannot be reached says nothing about the object, so the failure must not read
+    // as a missing one (see `request_token`). The client takes HTTPS only, so its plain-HTTP request to the
+    // metadata server fails in the transport before any name lookup or connection.
+    #[tokio::test]
+    async fn an_unreachable_metadata_server_is_transient() {
+        let https_only = HttpsConnectorBuilder::new().with_native_roots().unwrap().https_only().enable_http1().build();
+        let client: HttpClientEmpty = Client::builder(TokioExecutor::new()).build(https_only);
+
+        let refused = request_token(None, client).await.unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::TransientFileNotAvailable, "{refused:?}");
+    }
 }
