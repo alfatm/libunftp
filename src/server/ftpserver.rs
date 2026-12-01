@@ -471,6 +471,9 @@ where
     ///
     /// With [`FtpsRequired::All`](crate::options::FtpsRequired::All) for the data channel, `PROT C` is
     /// refused, and so are `PASV`, `EPSV`, `PORT` and the transfer commands unless `PROT P` is in force.
+    /// [`FtpsRequired::Accounts`](crate::options::FtpsRequired::Accounts) does the same for every user but
+    /// `anonymous`. Only `PROT P` counts: a TLS control channel does not protect the data channel.
+    /// [`FtpsRequired::None`](crate::options::FtpsRequired::None) refuses none of these.
     pub fn ftps_required<R>(mut self, for_control_chan: R, for_data_chan: R) -> Self
     where
         R: Into<FtpsRequired>,

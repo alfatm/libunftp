@@ -27,6 +27,8 @@ const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/resources/ftps/ca.p
 const EPSV_REFUSED_ADDR: &str = "127.0.0.1:2190";
 const PROT_C_ADDR: &str = "127.0.0.1:2197";
 const PROT_P_EPSV_ADDR: &str = "127.0.0.1:2198";
+/// This one requires TLS on both channels for every user but `anonymous`.
+const ACCOUNTS_ADDR: &str = "127.0.0.1:2180";
 
 /// These have FTPS available but not required, and a passive port of their own. A test can then tell when
 /// the server has taken its data connection: the port refuses connections from then on.
@@ -60,7 +62,7 @@ fn put_file(dir: &str, content: &str) {
 }
 
 /// Starts a server at `addr`, on a runtime of its own that outlives the test that starts it.
-fn serve(addr: &'static str, required: bool, passive_ports: Option<RangeInclusive<u16>>) {
+fn serve(addr: &'static str, required: FtpsRequired, passive_ports: Option<RangeInclusive<u16>>) {
     static FILES: Once = Once::new();
     FILES.call_once(|| {
         put_file("a", IN_A);
@@ -69,10 +71,8 @@ fn serve(addr: &'static str, required: bool, passive_ports: Option<RangeInclusiv
     let mut builder = ServerBuilder::new(Box::new(|| Filesystem::new(root()).unwrap()))
         .greeting("Welcome test")
         .ftps(CERTS, KEY)
-        .active_passive_mode(ActivePassiveMode::ActiveAndPassive);
-    if required {
-        builder = builder.ftps_required(FtpsRequired::All, FtpsRequired::All);
-    }
+        .active_passive_mode(ActivePassiveMode::ActiveAndPassive)
+        .ftps_required(required, required);
     if let Some(ports) = passive_ports {
         builder = builder.passive_ports(ports);
     }
@@ -217,7 +217,7 @@ async fn wait_until_taken(addr: SocketAddr) {
 // section 3), so that no transfer runs over a plain data connection.
 #[tokio::test(flavor = "current_thread")]
 async fn epsv_and_port_without_prot_p_are_refused_where_data_tls_is_required() {
-    serve(EPSV_REFUSED_ADDR, true, None);
+    serve(EPSV_REFUSED_ADDR, FtpsRequired::All, None);
     let mut client = Client::login_over_tls(EPSV_REFUSED_ADDR).await;
     let refused = "534 A TLS connection is required on the data channel";
     client.command("EPSV", refused).await;
@@ -226,12 +226,43 @@ async fn epsv_and_port_without_prot_p_are_refused_where_data_tls_is_required() {
     client.command("RETR /a/f", refused).await;
 }
 
+// With TLS required on the data channel for accounts, a user other than anonymous gets no data connection
+// and no transfer while PROT P is not in force, even over a TLS control channel, which protects no data.
+// Anonymous still moves data in the clear.
+#[tokio::test(flavor = "current_thread")]
+async fn accounts_need_prot_p_and_anonymous_does_not_where_data_tls_is_required_for_accounts() {
+    serve(ACCOUNTS_ADDR, FtpsRequired::Accounts, None);
+    let mut client = Client::login_over_tls(ACCOUNTS_ADDR).await;
+    let refused = "534 A TLS connection is required on the data channel";
+    client.command("EPSV", refused).await;
+    client.command("PORT 127,0,0,1,4,1", refused).await;
+    client.command("PASV", refused).await;
+    client.command("RETR /a/f", refused).await;
+    client.command("PROT C", "534 Cannot downgrade the data channel, TLS enforced.").await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    client.epsv().await;
+
+    let (stream, server) = Client::connect(ACCOUNTS_ADDR).await;
+    let mut anonymous = Client {
+        control: BufReader::new(Box::new(stream)),
+        server,
+    };
+    assert_eq!(anonymous.reply().await, "220 Welcome test");
+    anonymous.command("USER anonymous", "331 Password Required").await;
+    anonymous.command("PASS anonymous", "230 User logged in, proceed").await;
+    let addr = anonymous.pasv().await;
+    anonymous.command("RETR /a/f", "150 Sending data").await;
+    let data = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(read_to_end(data).await, IN_A);
+    assert_eq!(anonymous.reply().await, "226 Successfully sent");
+}
+
 // With TLS required on the data channel, the client cannot lower the protection level once PROT P is in
 // force: PROT C is refused with 534, as CCC is on the control channel. A data connection the client opens
 // after it is secured, and the transfer runs over TLS.
 #[tokio::test(flavor = "current_thread")]
 async fn prot_c_after_pasv_is_refused_where_data_tls_is_required() {
-    serve(PROT_C_ADDR, true, None);
+    serve(PROT_C_ADDR, FtpsRequired::All, None);
     let mut client = Client::login_over_tls(PROT_C_ADDR).await;
     client.command("PROT P", "200 PROT OK. Securing data channel").await;
     let addr = client.pasv().await;
@@ -245,7 +276,7 @@ async fn prot_c_after_pasv_is_refused_where_data_tls_is_required() {
 // The FTPS-only path itself: PROT P, then EPSV, carries a download over TLS.
 #[tokio::test(flavor = "current_thread")]
 async fn prot_p_and_epsv_carry_a_download_where_data_tls_is_required() {
-    serve(PROT_P_EPSV_ADDR, true, None);
+    serve(PROT_P_EPSV_ADDR, FtpsRequired::All, None);
     let mut client = Client::login_over_tls(PROT_P_EPSV_ADDR).await;
     client.command("PROT P", "200 PROT OK. Securing data channel").await;
     let addr = client.epsv().await;
@@ -260,7 +291,7 @@ async fn prot_p_and_epsv_carry_a_download_where_data_tls_is_required() {
 // directory, which CWD changed in between.
 #[tokio::test(flavor = "current_thread")]
 async fn retr_reads_from_the_directory_changed_to_after_the_data_connection_opened() {
-    serve(RETR_CWD_ADDR, false, Some(RETR_CWD_PASSIVE));
+    serve(RETR_CWD_ADDR, FtpsRequired::None, Some(RETR_CWD_PASSIVE));
     let mut client = Client::login(RETR_CWD_ADDR).await;
     client.command("CWD /a", "250 Successfully changed working directory").await;
     let addr = client.pasv().await;
@@ -280,7 +311,7 @@ async fn stor_writes_into_the_directory_changed_to_after_the_data_connection_ope
     let _ = std::fs::remove_file(&in_a);
     let _ = std::fs::remove_file(&in_b);
 
-    serve(STOR_CWD_ADDR, false, Some(STOR_CWD_PASSIVE));
+    serve(STOR_CWD_ADDR, FtpsRequired::None, Some(STOR_CWD_PASSIVE));
     let mut client = Client::login(STOR_CWD_ADDR).await;
     client.command("CWD /a", "250 Successfully changed working directory").await;
     let addr = client.pasv().await;
@@ -304,7 +335,7 @@ async fn stor_writes_into_the_directory_changed_to_after_the_data_connection_ope
 // data connection opened secures it, since the server takes the TLS handshake only once it has the command.
 #[tokio::test(flavor = "current_thread")]
 async fn prot_p_after_the_data_connection_opened_secures_the_transfer() {
-    serve(PROT_P_ADDR, false, Some(PROT_P_PASSIVE));
+    serve(PROT_P_ADDR, FtpsRequired::None, Some(PROT_P_PASSIVE));
     let mut client = Client::login(PROT_P_ADDR).await;
     let addr = client.pasv().await;
     let data = TcpStream::connect(addr).await.unwrap();

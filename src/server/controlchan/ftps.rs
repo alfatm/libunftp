@@ -107,45 +107,37 @@ where
     Next: ControlChanMiddleware,
 {
     async fn handle(&mut self, event: Event) -> Result<Reply, ControlChanError> {
-        match (self.ftps_requirement, event) {
-            (FtpsRequired::None, event) => self.next.handle(event).await,
-            (FtpsRequired::All, event) => match event {
-                // RFC 2228, section 3, lists 534 "Request denied for policy reasons" among PROT's replies.
-                // As CCC is refused on the control channel, a client cannot lower the data channel's
-                // protection the policy requires, rather than learn of it only at its next transfer.
-                Event::Command(Command::Prot { param: ProtParam::Clear }) => {
-                    Ok(Reply::new(ReplyCode::FtpsRequired, "Cannot downgrade the data channel, TLS enforced."))
-                }
-                Event::Command(ref command) if uses_data_channel(command) => {
-                    let is_tls = async {
-                        let session = self.session.lock().await;
-                        session.data_tls
-                    }
-                    .await;
-                    match is_tls {
-                        true => self.next.handle(event).await,
-                        false => Ok(Reply::new(ReplyCode::FtpsRequired, "A TLS connection is required on the data channel")),
-                    }
-                }
-                _ => self.next.handle(event).await,
-            },
-            (FtpsRequired::Accounts, event) => match event {
-                Event::Command(Command::Pasv) => {
-                    let (is_tls, username_opt) = async {
-                        let session = self.session.lock().await;
-                        (session.cmd_tls, session.username.clone())
-                    }
-                    .await;
-
-                    let username: String = username_opt.ok_or_else(|| ControlChanError::new(ControlChanErrorKind::IllegalState))?;
-                    let is_anonymous = is_anonymous_user(username)?;
-                    match (is_tls, is_anonymous) {
-                        (true, _) | (false, true) => self.next.handle(event).await,
-                        _ => Ok(Reply::new(ReplyCode::FtpsRequired, "A TLS connection is required on the data channel")),
-                    }
-                }
-                _ => self.next.handle(event).await,
-            },
+        let prot_c = matches!(event, Event::Command(Command::Prot { param: ProtParam::Clear }));
+        let guarded = prot_c || matches!(event, Event::Command(ref command) if uses_data_channel(command));
+        if self.ftps_requirement == FtpsRequired::None || !guarded {
+            return self.next.handle(event).await;
+        }
+        let (data_tls, username) = {
+            let session = self.session.lock().await;
+            (session.data_tls, session.username.clone())
+        };
+        // With `Accounts`, anonymous users may move data in the clear. A client that has not named a user
+        // yet goes on too: it can set up no data connection before it logs in, and PROT C then still
+        // leaves each later data command to this check.
+        if self.ftps_requirement == FtpsRequired::Accounts {
+            let exempt = match username {
+                Some(username) => is_anonymous_user(username)?,
+                None => true,
+            };
+            if exempt {
+                return self.next.handle(event).await;
+            }
+        }
+        // RFC 2228, section 3, lists 534 "Request denied for policy reasons" among PROT's replies.
+        // As CCC is refused on the control channel, a client cannot lower the data channel's
+        // protection the policy requires, rather than learn of it only at its next transfer.
+        if prot_c {
+            return Ok(Reply::new(ReplyCode::FtpsRequired, "Cannot downgrade the data channel, TLS enforced."));
+        }
+        // Only PROT P protects the data channel: a TLS control channel leaves the data in the clear.
+        match data_tls {
+            true => self.next.handle(event).await,
+            false => Ok(Reply::new(ReplyCode::FtpsRequired, "A TLS connection is required on the data channel")),
         }
     }
 }
