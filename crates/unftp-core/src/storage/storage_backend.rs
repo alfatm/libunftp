@@ -348,7 +348,10 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     ///
     /// Read by the default [`get_into`](Self::get_into): on `ABOR`, the reader is dropped once the
     /// server's next write to the client fails, and a call that has not returned yet is cancelled as
-    /// `get_into` describes.
+    /// `get_into` describes. A read that fails with an I/O error carrying a storage error
+    /// (`std::io::Error::other(error)`) is answered with that error's reply, its
+    /// [reply text](Error::with_reply_text) included, as if `get` had returned it; any other failed
+    /// read is answered by the I/O error's kind.
     async fn get<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P, start_pos: u64) -> Result<Box<dyn tokio::io::AsyncRead + Send + Sync + Unpin>>;
 
     /// Writes all bytes from `input` to `path`, beginning at `start_pos`, and returns the number of
@@ -420,11 +423,24 @@ pub trait StorageBackend<User: UserDetail>: Send + Sync + Debug {
     async fn cwd<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P) -> Result<()>;
 }
 
-// Maps IO errors to FTP errors in a sensible way.
-// We try to capture all the permanent failures.
-// The rest is assumed to be 'retryable' so they map to 4xx FTP reply, in this case a LocalError
+/// Maps an I/O error to the storage error the client is answered with.
+///
+/// An I/O error that carries a storage error, as `std::io::Error::other(error)` makes one, becomes
+/// that storage error, with its kind and its [reply text](Error::with_reply_text): a backend whose
+/// reader or writer must fail with an I/O error (the reader [`get`](StorageBackend::get) returns, the
+/// listing [`nlst`](StorageBackend::nlst) returns) refuses that way, and the client sees the same
+/// reply as when the backend returns the storage error itself.
+///
+/// Any other I/O error is mapped by its kind: the permanent failures to their `5xx` kinds, the rest,
+/// taken to be retryable, to [`ErrorKind::LocalError`] or, for a connection that was cut,
+/// [`ErrorKind::ConnectionClosed`].
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {
+        let carried = err.downcast::<Error>();
+        let err = match carried {
+            Ok(refused) => return refused,
+            Err(err) => err,
+        };
         let kind = err.kind();
         let raw_os_error = err.raw_os_error();
         match (kind, raw_os_error) {

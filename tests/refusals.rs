@@ -15,9 +15,11 @@ use std::fmt::Debug;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Once};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use unftp_core::auth::DefaultUser;
@@ -36,6 +38,11 @@ const LOCKED: &str = "locked";
 
 /// The text the backend sets on its refusal of a [`LOCKED`] file.
 const HOLDER: &str = "locked by Olga";
+
+/// `get` serves files whose name starts with this through a reader that sends [`CONTENT`], then fails
+/// with the refusal of a [`LOCKED`] file carried inside its I/O error, as when another client takes the
+/// file during the download.
+const SEIZED: &str = "seized";
 
 /// The one entry every listing the backend does not refuse holds.
 const ENTRY: &str = "entry.txt";
@@ -84,6 +91,15 @@ fn locked() -> Error {
     Error::from(ErrorKind::TransientFileNotAvailable).with_reply_text(HOLDER)
 }
 
+/// A reader that fails every read with the refusal of a [`LOCKED`] file, carried inside the I/O error.
+struct LockedReader;
+
+impl AsyncRead for LockedReader {
+    fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(std::io::Error::other(locked())))
+    }
+}
+
 #[derive(Debug)]
 struct RefusingStorage;
 
@@ -116,7 +132,11 @@ impl StorageBackend<DefaultUser> for RefusingStorage {
         if named(path.as_ref(), LOCKED) {
             return Err(locked());
         }
-        Ok(Box::new(Cursor::new(CONTENT.as_bytes().to_vec())))
+        let content = Cursor::new(CONTENT.as_bytes().to_vec());
+        if named(path.as_ref(), SEIZED) {
+            return Ok(Box::new(content.chain(LockedReader)));
+        }
+        Ok(Box::new(content))
     }
 
     async fn put<P: AsRef<Path> + Send + Debug, R: AsyncRead + Send + Sync + Unpin + 'static>(
@@ -264,6 +284,17 @@ async fn retr_of_a_file_the_backend_refuses_answers_its_code_and_text() {
 
     let (received, reply) = client.transfer(&format!("RETR {LOCKED}.txt")).await;
     assert_eq!(received, "");
+    assert_eq!(reply, format!("450 {HOLDER}"));
+}
+
+// A backend's reader can refuse only through an I/O error, so it carries its refusal inside one; the
+// client is answered with that refusal's code and text, as when `get` refuses, not with `451 Local error`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retr_whose_reader_the_backend_refuses_answers_its_code_and_text() {
+    let mut client = Client::login().await;
+
+    let (received, reply) = client.transfer(&format!("RETR {SEIZED}.txt")).await;
+    assert_eq!(received, CONTENT);
     assert_eq!(reply, format!("450 {HOLDER}"));
 }
 
