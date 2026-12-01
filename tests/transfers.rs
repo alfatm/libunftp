@@ -2494,3 +2494,76 @@ async fn abor_behind_a_quit_waiting_for_a_transfer_cancels_the_transfer() {
     assert_eq!(late, Err(std::io::ErrorKind::ConnectionRefused), "the passive port is still open");
     assert!(untouched(&name), "the backend saw the cancelled download");
 }
+
+// A graceful shutdown waits only for an upload's `put` after EOF. Anything else a session holds lets the
+// shutdown go at once: a hold leaked anywhere would make every shutdown wait its whole grace. Each of the
+// tests below runs a server of its own, on its own address, with a grace far longer than the wait it allows.
+fn shutdown_test_server(addr: &'static str) -> (oneshot::Sender<()>, tokio::task::JoinHandle<std::result::Result<(), libunftp::ServerError>>) {
+    let (shut_down, shutdown_indicator) = oneshot::channel::<()>();
+    let server = ServerBuilder::new(Box::new(|| TestStorage))
+        .authenticator(Arc::new(TestAuthenticator {}))
+        .greeting("Welcome test")
+        .shutdown_indicator(async move {
+            let _ = shutdown_indicator.await;
+            libunftp::options::Shutdown::new().grace_period(SHUTDOWN_GRACE)
+        })
+        .build()
+        .unwrap();
+    (shut_down, tokio::spawn(server.listen(addr)))
+}
+
+async fn shutdown_completes_at_once(shut_down: oneshot::Sender<()>, listening: tokio::task::JoinHandle<std::result::Result<(), libunftp::ServerError>>) {
+    shut_down.send(()).unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(2), listening).await;
+    let listened = completed.expect("the shutdown did not complete at once").unwrap();
+    assert!(listened.is_ok(), "{listened:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_idle_session_with_a_passive_port() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2176");
+    let mut client = Client::login_to("127.0.0.1:2176").await;
+    client.pasv().await;
+    shutdown_completes_at_once(shut_down, listening).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_stor_still_waiting_for_its_data_connection() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2177");
+    let mut client = Client::login_to("127.0.0.1:2177").await;
+    client.pasv().await;
+    client.command("STOR shutdown-queued.txt", "150 Ready to receive data").await;
+    shutdown_completes_at_once(shut_down, listening).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_download_in_progress() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2178");
+    let mut client = Client::login_to("127.0.0.1:2178").await;
+    let name = format!("{HELD}-shutdown-download.txt");
+    let (_seen, _never_released) = probe(&name);
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+    shutdown_completes_at_once(shut_down, listening).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_waits_for_no_upload_before_its_end() {
+    initialize();
+    let (shut_down, listening) = shutdown_test_server("127.0.0.1:2179");
+    let mut client = Client::login_to("127.0.0.1:2179").await;
+    let name = format!("{WATCHED}-shutdown-before-eof.txt");
+    let (mut seen, _release) = probe(&name);
+    let addr = client.pasv().await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    data.write_all(b"partial").await.unwrap();
+    assert_eq!(next(&mut seen).await, Seen::Started);
+    shutdown_completes_at_once(shut_down, listening).await;
+}

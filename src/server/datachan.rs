@@ -404,9 +404,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for AbortableReader<R> {
 /// read has returned EOF by then. Such an upload is whole and `put` is storing it, so it is never
 /// cancelled: it is waited for however long it takes, and the upload is answered by what it returns, the
 /// ABOR after it as one with no transfer left to abort (RFC 959, section 4.1.3). No stall comes after EOF.
-/// A call still running past [`ABORTED_CALL_GRACE`] is logged as a warning, once. Cancelled, a backend that stores in a task of its own would store the file after the client was told
-/// the upload failed, and one that stores inside `put` would be stopped halfway through. This holds once
-/// the control loop has ended too: its end aborts the transfer as ABOR does, and `put` ends in this task
+/// A call still running past [`ABORTED_CALL_GRACE`] is logged as a warning, once. Cancelled, a backend
+/// that stores in a task of its own would store the file after the client was told the upload failed,
+/// and one that stores inside `put` would be stopped halfway through. This holds once the control loop
+/// has ended too: its end aborts the transfer as ABOR does, and `put` ends in this task
 /// with no one to answer, one call for the session's one transfer. Until `put` returns, `shutdown_hold`
 /// keeps the server's graceful shutdown waiting for it, up to the shutdown's grace period; the control
 /// loop ends as the shutdown begins, so a commit would otherwise be dropped halfway as the host exits.
@@ -980,8 +981,9 @@ where
         end_transfer(&control_msg_tx, &logger, abort.id(), reply).await;
     }
 
-    /// Runs the transfer command and tells what to answer it with. Only an upload keeps `shutdown_hold`:
-    /// the end of the control loop cuts any other transfer short at once.
+    /// Runs the transfer command and tells what to answer it with. A download or a listing holds
+    /// `shutdown_hold` until it returns, which is at once on a shutdown: the end of the control loop cuts
+    /// it short. Only an upload whose reader reached EOF keeps it past that, until `put` returns.
     #[tracing_attributes::instrument]
     async fn execute_command(self, cmd: DataChanCmd, shutdown_hold: Option<shutdown::Hold>, abort: &mut AbortSubscription) -> ControlChanMsg {
         match cmd {
