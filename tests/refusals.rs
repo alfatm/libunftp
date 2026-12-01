@@ -33,6 +33,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// `list` refuses directories whose name starts with this as too large to list.
 const HUGE: &str = "huge";
 
+/// The text the backend sets on its refusal of a [`HUGE`] directory.
+const TOO_LARGE: &str = "too many entries to list";
+
 /// `metadata`, `get` and `get_into` refuse files whose name starts with this as held by another client.
 const LOCKED: &str = "locked";
 
@@ -120,7 +123,7 @@ impl StorageBackend<DefaultUser> for RefusingStorage {
 
     async fn list<P: AsRef<Path> + Send + Debug>(&self, _user: &DefaultUser, path: P) -> Result<Vec<Fileinfo<PathBuf, Self::Metadata>>> {
         if named(path.as_ref(), HUGE) {
-            return Err(Error::from(ErrorKind::ExceededStorageAllocationError));
+            return Err(Error::from(ErrorKind::ExceededStorageAllocationError).with_reply_text(TOO_LARGE));
         }
         Ok(vec![Fileinfo {
             path: path.as_ref().join(ENTRY),
@@ -259,7 +262,7 @@ impl Client {
 }
 
 // The default `StorageBackend::nlst` builds on `list`; a refusal of `list` must reach the client with its
-// own code, as it does for LIST, and not as the `550` lftp reads as an empty directory.
+// own code and text, as it does for LIST, and not as the `550` lftp reads as an empty directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nlst_of_a_directory_the_backend_refuses_answers_its_552() {
     let mut client = Client::login().await;
@@ -270,7 +273,21 @@ async fn nlst_of_a_directory_the_backend_refuses_answers_its_552() {
 
     let (listed, reply) = client.transfer(&format!("NLST {HUGE}")).await;
     assert_eq!(listed, "");
-    assert_eq!(reply, "552 Exceeded storage allocation");
+    assert_eq!(reply, format!("552 {TOO_LARGE}"));
+}
+
+// LIST hands the backend's refusal of `list` to the client as it is, code and text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_of_a_directory_the_backend_refuses_answers_its_552() {
+    let mut client = Client::login().await;
+
+    let (listed, reply) = client.transfer("LIST dir").await;
+    assert!(listed.ends_with(&format!(" {ENTRY}\r\n")), "unexpected listing {listed:?}");
+    assert_eq!(reply, "226 Listed the directory");
+
+    let (listed, reply) = client.transfer(&format!("LIST {HUGE}")).await;
+    assert_eq!(listed, "");
+    assert_eq!(reply, format!("552 {TOO_LARGE}"));
 }
 
 // A file another client holds is a transient refusal (`450`), and the backend's text names the holder.
@@ -311,8 +328,8 @@ async fn mlst_of_a_file_the_backend_refuses_answers_its_code_and_text() {
     client.command(&format!("MLST {LOCKED}.txt"), &format!("450 {HOLDER}")).await;
 }
 
-// STAT with a path lists over the control channel; the backend's refusal of that listing keeps its kind,
-// rather than turning into a `451` local error.
+// STAT with a path lists over the control channel; the backend's refusal of that listing keeps its kind
+// and text, rather than turning into a `451` local error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stat_of_a_directory_the_backend_refuses_answers_its_552() {
     let mut client = Client::login().await;
@@ -321,5 +338,5 @@ async fn stat_of_a_directory_the_backend_refuses_answers_its_552() {
     let listed = client.reply().await;
     assert!(listed.starts_with("200 ") && listed.ends_with(ENTRY), "unexpected reply {listed:?}");
 
-    client.command(&format!("STAT {HUGE}"), "552 Exceeded storage allocation").await;
+    client.command(&format!("STAT {HUGE}"), &format!("552 {TOO_LARGE}")).await;
 }
