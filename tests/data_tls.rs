@@ -29,6 +29,7 @@ const PROT_C_ADDR: &str = "127.0.0.1:2197";
 const PROT_P_EPSV_ADDR: &str = "127.0.0.1:2198";
 /// This one requires TLS on both channels for every user but `anonymous`.
 const ACCOUNTS_ADDR: &str = "127.0.0.1:2180";
+const REST_ADDR: &str = "127.0.0.1:2181";
 
 /// These have FTPS available but not required, and a passive port of their own. A test can then tell when
 /// the server has taken its data connection: the port refuses connections from then on.
@@ -255,6 +256,22 @@ async fn accounts_need_prot_p_and_anonymous_does_not_where_data_tls_is_required_
     let data = TcpStream::connect(addr).await.unwrap();
     assert_eq!(read_to_end(data).await, IN_A);
     assert_eq!(anonymous.reply().await, "226 Successfully sent");
+}
+
+// A REST offset applies only to the transfer command right after it (RFC 959, section 4.1.3), refused or
+// not: a RETR refused for want of PROT P ends it, and the next RETR sends the whole file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_transfer_refused_for_want_of_prot_p_ends_the_rest_offset() {
+    serve(REST_ADDR, FtpsRequired::All, None);
+    let mut client = Client::login_over_tls(REST_ADDR).await;
+    client.command("REST 4", "350 Restarting at 4. Now send STORE or RETRIEVE.").await;
+    client.command("RETR /a/f", "534 A TLS connection is required on the data channel").await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    let addr = client.epsv().await;
+    client.command("RETR /a/f", "150 Sending data").await;
+    let data = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(read_to_end(tls(data).await).await, IN_A);
+    assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
 // With TLS required on the data channel, the client cannot lower the protection level once PROT P is in

@@ -135,10 +135,16 @@ where
             return Ok(Reply::new(ReplyCode::FtpsRequired, "Cannot downgrade the data channel, TLS enforced."));
         }
         // Only PROT P protects the data channel: a TLS control channel leaves the data in the clear.
-        match data_tls {
-            true => self.next.handle(event).await,
-            false => Ok(Reply::new(ReplyCode::FtpsRequired, "A TLS connection is required on the data channel")),
+        if data_tls {
+            return self.next.handle(event).await;
         }
+        if matches!(event, Event::Command(ref command) if transfers(command)) {
+            // A REST offset applies to the transfer command right after it (RFC 959, section 4.1.3), and an
+            // accepted one consumes it whether or not the transfer starts. A refused one consumes it too, or
+            // the client's next transfer would start at an offset given for another.
+            self.session.lock().await.start_pos = 0;
+        }
+        Ok(Reply::new(ReplyCode::FtpsRequired, "A TLS connection is required on the data channel"))
     }
 }
 
@@ -147,18 +153,14 @@ where
 /// no order of commands moves data in the clear, whatever the protection level was as the data connection
 /// was set up.
 fn uses_data_channel(command: &Command) -> bool {
+    matches!(command, Command::Pasv | Command::Epsv | Command::Port { .. }) || transfers(command)
+}
+
+/// Tells if `command` moves data over the data connection.
+fn transfers(command: &Command) -> bool {
     matches!(
         command,
-        Command::Pasv
-            | Command::Epsv
-            | Command::Port { .. }
-            | Command::Retr { .. }
-            | Command::Stor { .. }
-            | Command::Stou
-            | Command::Appe { .. }
-            | Command::List { .. }
-            | Command::Nlst { .. }
-            | Command::Mlsd { .. }
+        Command::Retr { .. } | Command::Stor { .. } | Command::Stou | Command::Appe { .. } | Command::List { .. } | Command::Nlst { .. } | Command::Mlsd { .. }
     )
 }
 
