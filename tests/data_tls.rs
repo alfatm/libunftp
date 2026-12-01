@@ -28,8 +28,8 @@ const EPSV_REFUSED_ADDR: &str = "127.0.0.1:2190";
 const PROT_C_ADDR: &str = "127.0.0.1:2197";
 const PROT_P_EPSV_ADDR: &str = "127.0.0.1:2198";
 /// This one requires TLS on both channels for every user but `anonymous`.
-const ACCOUNTS_ADDR: &str = "127.0.0.1:2180";
-const REST_ADDR: &str = "127.0.0.1:2181";
+const ACCOUNTS_ADDR: &str = "127.0.0.1:2200";
+const REST_ADDR: &str = "127.0.0.1:2201";
 
 /// These have FTPS available but not required, and a passive port of their own. A test can then tell when
 /// the server has taken its data connection: the port refuses connections from then on.
