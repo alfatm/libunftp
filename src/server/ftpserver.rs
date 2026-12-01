@@ -532,6 +532,9 @@ where
 
     /// Set the greeting that will be sent to the client after connecting.
     ///
+    /// The greeting is sent as one line of the `220` reply: a control character in it, a carriage
+    /// return (`\r`) or a line feed (`\n`) included, is sent as U+FFFD.
+    ///
     /// # Example
     ///
     /// ```rust

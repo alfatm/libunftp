@@ -1,6 +1,11 @@
 use std::fmt;
 
 /// A reply to the FTP client.
+///
+/// The server writes the line endings of a reply itself. A control character in a line's text, a
+/// carriage return (`\r`) or a line feed (`\n`) included, is sent as U+FFFD, so that no text, such as
+/// a file name, can end a line early and pass for another reply. A reply of several lines is a
+/// [`MultiLine`](Self::MultiLine) with one item per line.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Reply {
     /// No reply is sent for this command.

@@ -60,8 +60,8 @@ async fn help_reply(addr: &str) -> Vec<String> {
 async fn help_text_default_is_unchanged() {
     tokio::spawn(serve(DEFAULT_ADDR, None));
     let reply = help_reply(DEFAULT_ADDR).await;
-    assert_eq!(reply[0], "214-Help:");
-    assert!(reply.iter().any(|l| l.starts_with("Powered by libunftp: ")), "{reply:?}");
+    let powered = format!("Powered by libunftp: {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(reply, ["214-Help:", powered.as_str(), "214 View the docs at: https://unftp.rs/"]);
 }
 
 #[tokio::test(flavor = "current_thread")]

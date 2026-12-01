@@ -2,6 +2,11 @@
 
 ### Unreleased
 
+- libunftp: Send a control character in a reply line's text as U+FFFD, in every reply, single-line or multi-line. A
+  file name with a CR or LF in it (Linux allows `a\r\n200 ok`) listed by `STAT <path>` ended the reply line early,
+  and the rest passed for a reply of its own, which the client matched to its next command. The same holds for a
+  greeting, a `Reply` from a custom `SITE` handler and any other reply text: a line break inside it is no longer
+  sent; a reply of several lines is a `Reply::MultiLine` with one item per line.
 - libunftp: With FTPS required on the data channel, refuse `EPSV` and `PORT` without `PROT P` with `534`, as `PASV`
   was, and refuse `RETR`, `STOR`, `STOU`, `APPE`, `LIST`, `NLST` and `MLSD` whenever `PROT P` is not in force, with
   `521` "data connection cannot be opened with this PROT setting" (RFC 4217, section 10.2), the new

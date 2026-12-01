@@ -166,6 +166,16 @@ impl Decoder for FtpCodec {
     }
 }
 
+// The text of one reply line as it is written: each control character in it is written as U+FFFD.
+// A reply's text can come from outside the server, such as a file name a backend lists for `STAT`, and
+// a CR or LF in it would end the line early and let the rest pass for another reply (RFC 959, section
+// 4.2, ends each reply line with CRLF). The line endings are the codec's own, written around this text.
+// `unftp-core` keeps a storage error's reply text on one line the same way, inside its public
+// `Error::with_reply_text`; sharing that code would add an item to that crate's public API.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+}
+
 impl Encoder<Reply> for FtpCodec {
     type Error = ControlChanError;
 
@@ -180,10 +190,11 @@ impl Encoder<Reply> for FtpCodec {
                 if msg.is_empty() {
                     writeln!(buffer, "{}\r", code as u32)?;
                 } else {
-                    writeln!(buffer, "{} {}\r", code as u32, msg)?;
+                    writeln!(buffer, "{} {}\r", code as u32, one_line(&msg))?;
                 }
             }
-            Reply::MultiLine { code, mut lines } => {
+            Reply::MultiLine { code, lines } => {
+                let mut lines: Vec<String> = lines.iter().map(|line| one_line(line)).collect();
                 // Get the last line since it needs to be preceded by the response code.
                 let last_line = lines.pop().unwrap_or_default();
 
@@ -219,6 +230,32 @@ mod tests {
         codec.encode(reply, &mut buf).unwrap();
 
         assert_eq!(buf, "214-Usage: foo\r\n\r\n214 Options:\r\n".as_bytes());
+    }
+
+    // A file name such as "a\r\n200 ok" (Linux allows it) in a reply's text must not end the reply line
+    // and pass for a reply of its own: the client would match it to its next command.
+    #[test]
+    fn encode_keeps_a_line_break_in_a_reply_text_inside_its_line() {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::new();
+        let reply = Reply::new_multiline(ReplyCode::CommandOkay, vec!["-rw-r--r-- a\r\n200 ok", "a\r\n200 ok"]);
+        codec.encode(reply, &mut buf).unwrap();
+        assert_eq!(buf, "200--rw-r--r-- a\u{fffd}\u{fffd}200 ok\r\n200 a\u{fffd}\u{fffd}200 ok\r\n".as_bytes());
+
+        let mut buf = BytesMut::new();
+        codec.encode(Reply::new(ReplyCode::FileStatus, "a\r\n200 ok\x07\t"), &mut buf).unwrap();
+        assert_eq!(buf, "213 a\u{fffd}\u{fffd}200 ok\u{fffd}\u{fffd}\r\n".as_bytes());
+    }
+
+    // A middle line that starts with a digit is still indented, so that it cannot pass for the last line;
+    // its other characters, Unicode included, are written as they are.
+    #[test]
+    fn encode_keeps_printable_text_and_indents_a_line_that_starts_with_a_digit() {
+        let mut codec = FtpCodec::new();
+        let mut buf = BytesMut::new();
+        let reply = Reply::new_multiline(ReplyCode::SystemStatus, vec!["Extensions supported:", "200 Ayşe", " SIZE", "END"]);
+        codec.encode(reply, &mut buf).unwrap();
+        assert_eq!(buf, "211-Extensions supported:\r\n 200 Ayşe\r\n SIZE\r\n211 END\r\n".as_bytes());
     }
 
     #[test]
