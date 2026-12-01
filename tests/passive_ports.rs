@@ -1,8 +1,8 @@
 #![allow(missing_docs)]
 
 //! What a session's passive ports hold in the legacy listener mode, as an internet-facing server with a
-//! small passive port range sees it: a session holds one port at a time, whatever its client sends, and
-//! none once it has ended.
+//! small passive port range sees it: a session holds one port at a time, whatever its client sends or
+//! fails to read, and none once it has ended.
 
 pub mod common;
 
@@ -13,8 +13,8 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpSocket, TcpStream};
 use unftp_sbe_fs::Filesystem;
 
 /// A server whose passive range holds two ports: a session that set up one can set up the next on the
@@ -26,17 +26,25 @@ const REPLACING_PORTS: RangeInclusive<u16> = 2231..=2232;
 const CLOSING_ADDR: &str = "127.0.0.1:2233";
 const CLOSING_PORTS: RangeInclusive<u16> = 2234..=2234;
 
+/// A server closing a session idle for a second, with a passive range of two ports, for the test whose
+/// client reads no reply.
+const DEAF_ADDR: &str = "127.0.0.1:2235";
+const DEAF_PORTS: RangeInclusive<u16> = 2236..=2237;
+const DEAF_IDLE_SECS: u64 = 1;
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-async fn run(addr: &'static str, passive_ports: RangeInclusive<u16>) {
+async fn run(addr: &'static str, passive_ports: RangeInclusive<u16>, idle_session_secs: Option<u64>) {
     let root = std::env::temp_dir();
-    let server = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap()))
+    let mut builder = ServerBuilder::new(Box::new(move || Filesystem::new(root.clone()).unwrap()))
         .authenticator(Arc::new(TestAuthenticator {}))
         .greeting("Welcome test")
-        .passive_ports(passive_ports)
-        .build()
-        .unwrap();
+        .passive_ports(passive_ports);
+    if let Some(secs) = idle_session_secs {
+        builder = builder.idle_session_timeout(secs);
+    }
+    let server = builder.build().unwrap();
     server.listen(addr).await.unwrap();
 }
 
@@ -48,7 +56,11 @@ fn initialize() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         std::thread::spawn(move || {
             runtime.block_on(async {
-                tokio::join!(run(REPLACING_ADDR, REPLACING_PORTS), run(CLOSING_ADDR, CLOSING_PORTS));
+                tokio::join!(
+                    run(REPLACING_ADDR, REPLACING_PORTS, None),
+                    run(CLOSING_ADDR, CLOSING_PORTS, None),
+                    run(DEAF_ADDR, DEAF_PORTS, Some(DEAF_IDLE_SECS)),
+                );
             })
         });
     });
@@ -160,4 +172,38 @@ async fn a_passive_port_closes_with_its_session() {
     read.expect("the control connection was not closed in time").unwrap();
     assert_eq!(rest, "");
     assert_refused(port).await;
+}
+
+// A client that reads no reply cannot hold a passive port for good. This one sends PASV after PASV without
+// reading, with a small receive buffer, until the server's write of a 227 blocks on the full connection; the
+// port that reply names would wait for its client only once the reply is written. The write is bounded by
+// the idle session timeout: the server then closes the control connection, which the client's next write
+// finds reset, and the session's port with it, so neither port of the range listens any more.
+#[tokio::test(flavor = "current_thread")]
+async fn a_client_that_reads_no_reply_cannot_hold_a_passive_port() {
+    initialize();
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut connected = socket.connect(DEAF_ADDR.parse().unwrap()).await;
+    for _ in 0..3 {
+        if connected.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::new(1, 0)).await;
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        connected = socket.connect(DEAF_ADDR.parse().unwrap()).await;
+    }
+    let client = Client::login_on(connected.unwrap()).await;
+
+    let Client { replies, mut commands } = client;
+    let pasvs = "PASV\r\n".repeat(1000);
+    let flood = tokio::spawn(async move { while commands.write_all(pasvs.as_bytes()).await.is_ok() {} });
+    let bound = Duration::from_secs(DEAF_IDLE_SECS) + PATIENCE;
+    let ended = tokio::time::timeout(bound, flood).await;
+    ended.expect("the server kept the control connection of a client that reads no reply").unwrap();
+    for port in DEAF_PORTS {
+        assert_refused(port).await;
+    }
+    drop(replies);
 }

@@ -115,6 +115,10 @@
   and the end of the session closes it too, so a late connection to a replaced port is refused. Each replaced port
   stayed bound until its wait ran out, so one client sending `PASV` in a loop could keep the whole passive range
   bound, and every other session got `425`.
+- libunftp: Close the control connection of a client that reads no reply for the idle session timeout, once the
+  connection's buffers are full. The write waited for good, and with it the session and its passive port: the
+  idle timer does not run during a write, and the port's wait starts once its reply is written. A port is now
+  held for at most the idle session timeout plus `passive_accept_timeout`, whatever its client reads.
 - libunftp: In the pooled listener mode, a passive port range of a single port works, and the last port of a range
   is handed out too. A single port divided by zero, which panicked the listener, and the search for a free port
   never reached the range's last port.

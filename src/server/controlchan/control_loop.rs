@@ -485,7 +485,17 @@ where
                                 told_after_transfer.extend(told);
                                 Ok(start_tls)
                             } else {
-                                let sent = reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await;
+                                // A client that stops reading its control connection blocks this write once the
+                                // socket's buffers are full. The loop reads nothing and runs no idle timer during
+                                // the write, and a passive port's wait starts only once its reply is written, so
+                                // the idle session timeout bounds the write: a session whose client reads no reply
+                                // for that long ends, and its passive port with it.
+                                let sent =
+                                    tokio::time::timeout(idle_session_timeout, reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok)))).await;
+                                let Ok(sent) = sent else {
+                                    slog::warn!(logger, "Closing control connection: the client read no reply for {:?}", idle_session_timeout);
+                                    return;
+                                };
                                 for written in told {
                                     // A passive port whose wait has ended listens no more.
                                     let _ = written.send(());
@@ -545,8 +555,8 @@ where
                     // connection never opened, keep their place ahead of this one.
                     let replies_first = std::mem::take(&mut shared_session.lock().await.replies_first);
                     let replies = replies_first.into_iter().chain(std::iter::once(reply));
-                    let result = reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok))).await;
-                    if result.is_err() {
+                    let result = tokio::time::timeout(idle_session_timeout, reply_sink.send_all(&mut futures_util::stream::iter(replies.map(Ok)))).await;
+                    if !matches!(result, Ok(Ok(()))) {
                         slog::warn!(logger, "Could not send error reply to client");
                         return;
                     }
