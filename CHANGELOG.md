@@ -22,6 +22,8 @@
   padded with zeros up to that length, or created afresh full of zeros, before the appended bytes; a `REST` past the
   end followed by `STOR` grew the file to the `REST` offset the same way, so `REST 1000000000` made a 1 GB sparse
   file. RFC 3659 answers a `REST` past the end with `554`, which no storage error kind maps to yet.
+- unftp-sbe-gcs: Refuse a path that is not valid UTF-8 with `553` "file name not allowed" rather than `550` "file
+  not available": GCS object names are UTF-8, so such a name is refused as a name, not answered as a missing object.
 - unftp-sbe-gcs: Report a failure to get an access token, by service account key or by Workload Identity, as
   `450` when the token endpoint cannot be reached and `451` otherwise, never as `550` "file not available". `APPE`
   takes that reply from `metadata` for a missing object and uploads from offset 0, so a token fetch that failed

@@ -280,7 +280,9 @@ impl GcsClient {
 
             Ok(result_path)
         } else {
-            Err(Error::from(ErrorKind::PermanentFileNotAvailable))
+            // GCS object names are UTF-8, so no object can carry this name: the name itself is refused (553),
+            // rather than reported as a missing object (550).
+            Err(Error::from(ErrorKind::FileNameNotAllowedError))
         }
     }
 
@@ -638,6 +640,28 @@ mod tests {
         }
     }
     */
+
+    // A name that is not UTF-8 can name no GCS object, so it is refused as a name (553), not answered as a
+    // missing object (550); a UTF-8 name on the same path is encoded.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_name_is_not_allowed() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let client = GcsClient::new(
+            String::from("http://127.0.0.1:1"),
+            String::from("bucket"),
+            PathBuf::from("root"),
+            AuthMethod::None,
+        );
+
+        let refused = client.path_str(Path::new(OsStr::from_bytes(b"dir/n\xffme")), TrailingSlash::AsIs).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::FileNameNotAllowedError);
+
+        let encoded = client.path_str(Path::new("dir/name"), TrailingSlash::AsIs).unwrap();
+        assert_eq!(encoded, "root%2Fdir%2Fname");
+    }
 
     #[tokio::test]
     async fn cached_token() {
