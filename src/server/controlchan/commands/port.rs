@@ -95,6 +95,15 @@ where
             return Ok(Reply::new(ReplyCode::CommandSyntaxError, "Illegal PORT command: not the client's address"));
         }
 
+        // A data connection to a port below 1024 lets the client send a privileged service on its own
+        // address, or one its NAT forwards there, the bytes of a file it uploaded: the bounce attack aimed
+        // at the client's side (RFC 2577, section 3, recommends refusing such a port). 500 for the same
+        // reasons as above, as vsftpd and ProFTPD answer it.
+        if addr.port() < 1024 {
+            slog::warn!(logger, "Refusing PORT to {}, a privileged port", addr);
+            return Ok(Reply::new(ReplyCode::CommandSyntaxError, "Illegal PORT command: privileged port"));
+        }
+
         // The connection is made in a task of its own, as a passive port's is accepted: a client whose
         // firewall drops the server's SYN would otherwise hold the control loop, which runs this handler,
         // for as long as the system retries it, minutes on Linux. It is bounded by the passive accept

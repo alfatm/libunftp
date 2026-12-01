@@ -1829,6 +1829,21 @@ async fn port_to_another_host_is_refused_without_connecting() {
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
 
+// PORT naming a port below 1024 is refused with 500 (RFC 2577, section 3: the server would carry the bytes
+// the client chose to a privileged service on the client's side), and sets up no data connection: the
+// transfer command after it gets 425 at once. 1023 is the last port refused, 1024 and 1025 are accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn port_to_a_privileged_port_is_refused() {
+    initialize();
+    let mut client = Client::login().await;
+
+    client.command("PORT 127,0,0,1,0,25", "500 Illegal PORT command: privileged port").await;
+    client.command("PORT 127,0,0,1,3,255", "500 Illegal PORT command: privileged port").await;
+    client.command("RETR content.txt", "425 No data connection established").await;
+    client.command("PORT 127,0,0,1,4,0", "200 PORT command successful").await;
+    client.command("PORT 127,0,0,1,4,1", "200 PORT command successful").await;
+}
+
 // A dual-stack server sees an IPv4 client's control connection come from an IPv4-mapped IPv6 address. The
 // client names its IPv4 address in PORT, which is its own: the PORT is answered 200, and the data
 // connection the server opens to it over IPv4 carries the transfer. The server runs in this test alone,

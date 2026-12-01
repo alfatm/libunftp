@@ -2,6 +2,9 @@
 
 ### Unreleased
 
+- libunftp: Refuse `PORT` to a port below 1024 with `500`, as RFC 2577 (section 3) recommends and vsftpd and ProFTPD
+  do. With active mode on, a client could have the server send the bytes of a file it chose to a privileged service
+  on the client's address, or one its NAT forwards there.
 - libunftp: With FTPS required on the data channel, refuse `EPSV` and `PORT` without `PROT P` with `534`, as `PASV`
   was, and refuse `RETR`, `STOR`, `STOU`, `APPE`, `LIST`, `NLST` and `MLSD` whenever `PROT P` is not in force, with
   `521` "data connection cannot be opened with this PROT setting" (RFC 4217, section 10.2), the new
