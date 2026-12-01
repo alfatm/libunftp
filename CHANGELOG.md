@@ -7,6 +7,9 @@
   force. `PROT C` is refused with `534` too (RFC 2228 lists it for a policy refusal), as `CCC` is on the control
   channel. A client could move data in the clear through `EPSV` or `PORT`, or with `PROT C` sent between `PASV` and
   opening the data connection.
+- libunftp: Run a transfer in the working directory and under the protection level in force when its command was
+  given. A client that opened the data connection and then sent `CWD` or `PROT` had its transfer read or write in the
+  directory, and with the protection, in force when the data connection opened.
 - libunftp: Decode the control connection as Telnet (RFC 854): drop Telnet commands, option negotiation and subnegotiation,
   and read a doubled `0xFF` as one byte. lftp's default `IAC IP IAC DM` before `ABOR` is now answered instead of
   closing the connection with `500`. A lone `0xFF` before a byte that is no Telnet command stays in the command's

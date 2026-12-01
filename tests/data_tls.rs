@@ -28,6 +28,15 @@ const EPSV_REFUSED_ADDR: &str = "127.0.0.1:2190";
 const PROT_C_ADDR: &str = "127.0.0.1:2197";
 const PROT_P_EPSV_ADDR: &str = "127.0.0.1:2198";
 
+/// These have FTPS available but not required, and a passive port of their own. A test can then tell when
+/// the server has taken its data connection: the port refuses connections from then on.
+const RETR_CWD_ADDR: &str = "127.0.0.1:2191";
+const RETR_CWD_PASSIVE: RangeInclusive<u16> = 2192..=2192;
+const STOR_CWD_ADDR: &str = "127.0.0.1:2193";
+const STOR_CWD_PASSIVE: RangeInclusive<u16> = 2194..=2194;
+const PROT_P_ADDR: &str = "127.0.0.1:2195";
+const PROT_P_PASSIVE: RangeInclusive<u16> = 2196..=2196;
+
 /// How long a test waits for a reply or an event before it fails.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -115,6 +124,18 @@ impl Client {
         (stream, server)
     }
 
+    /// Logs in over a plain control connection.
+    async fn login(addr: &str) -> Client {
+        let (stream, server) = Client::connect(addr).await;
+        let mut client = Client {
+            control: BufReader::new(Box::new(stream)),
+            server,
+        };
+        assert_eq!(client.reply().await, "220 Welcome test");
+        client.log_in().await;
+        client
+    }
+
     /// Secures the control connection with `AUTH TLS`, then logs in.
     async fn login_over_tls(addr: &str) -> Client {
         let (stream, server) = Client::connect(addr).await;
@@ -180,6 +201,16 @@ async fn read_reply(control: &mut (impl AsyncBufReadExt + Unpin)) -> String {
     line.trim_end_matches("\r\n").to_owned()
 }
 
+/// Waits until the server has taken the data connection the client opened to the passive port `addr`:
+/// the port's listener, the only one on it, closes once the server has done so, and refuses connections
+/// from then on.
+async fn wait_until_taken(addr: SocketAddr) {
+    let deadline = Instant::now() + PATIENCE;
+    while TcpStream::connect(addr).await.is_ok() {
+        assert!(Instant::now() < deadline, "the server did not take the data connection to {addr} in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
 // With TLS required on the data channel, no command sets up a data connection while PROT P is not in
 // force: EPSV and PORT are refused as PASV is, with 534 "Request denied for policy reasons" (RFC 2228,
@@ -220,6 +251,66 @@ async fn prot_p_and_epsv_carry_a_download_where_data_tls_is_required() {
     let addr = client.epsv().await;
     client.command("RETR /a/f", "150 Sending data").await;
     let data = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(read_to_end(tls(data).await).await, IN_A);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// A transfer runs in the working directory in force when the client gives the transfer command, not the one
+// in force when it opened the data connection: RFC 959 resolves the command's pathname against the current
+// directory, which CWD changed in between.
+#[tokio::test(flavor = "current_thread")]
+async fn retr_reads_from_the_directory_changed_to_after_the_data_connection_opened() {
+    serve(RETR_CWD_ADDR, false, Some(RETR_CWD_PASSIVE));
+    let mut client = Client::login(RETR_CWD_ADDR).await;
+    client.command("CWD /a", "250 Successfully changed working directory").await;
+    let addr = client.pasv().await;
+    let data = TcpStream::connect(addr).await.unwrap();
+    wait_until_taken(addr).await;
+    client.command("CWD /b", "250 Successfully changed working directory").await;
+    client.command("RETR f", "150 Sending data").await;
+    assert_eq!(read_to_end(data).await, IN_B);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+}
+
+// The same for an upload: STOR writes into the directory changed to after the data connection opened.
+#[tokio::test(flavor = "current_thread")]
+async fn stor_writes_into_the_directory_changed_to_after_the_data_connection_opened() {
+    let name = format!("stored-{}.txt", std::process::id());
+    let (in_a, in_b) = (root().join("a").join(&name), root().join("b").join(&name));
+    let _ = std::fs::remove_file(&in_a);
+    let _ = std::fs::remove_file(&in_b);
+
+    serve(STOR_CWD_ADDR, false, Some(STOR_CWD_PASSIVE));
+    let mut client = Client::login(STOR_CWD_ADDR).await;
+    client.command("CWD /a", "250 Successfully changed working directory").await;
+    let addr = client.pasv().await;
+    let mut data = TcpStream::connect(addr).await.unwrap();
+    wait_until_taken(addr).await;
+    client.command("CWD /b", "250 Successfully changed working directory").await;
+    client.command(&format!("STOR {name}"), "150 Ready to receive data").await;
+    data.write_all(b"uploaded").await.unwrap();
+    data.shutdown().await.unwrap();
+    assert_eq!(client.reply().await, "226 File successfully written");
+
+    let stored = std::fs::read_to_string(&in_b);
+    let misplaced = in_a.exists();
+    let _ = std::fs::remove_file(&in_a);
+    let _ = std::fs::remove_file(&in_b);
+    assert_eq!(stored.ok().as_deref(), Some("uploaded"), "the upload is not in the directory changed to");
+    assert!(!misplaced, "the upload went to the directory in force as the data connection opened");
+}
+
+// A data connection is never less protected than the transfer command was given under: PROT P after the
+// data connection opened secures it, since the server takes the TLS handshake only once it has the command.
+#[tokio::test(flavor = "current_thread")]
+async fn prot_p_after_the_data_connection_opened_secures_the_transfer() {
+    serve(PROT_P_ADDR, false, Some(PROT_P_PASSIVE));
+    let mut client = Client::login(PROT_P_ADDR).await;
+    let addr = client.pasv().await;
+    let data = TcpStream::connect(addr).await.unwrap();
+    wait_until_taken(addr).await;
+    client.command("PROT P", "200 PROT OK. Securing data channel").await;
+    client.command("RETR /a/f", "150 Sending data").await;
     assert_eq!(read_to_end(tls(data).await).await, IN_A);
     assert_eq!(client.reply().await, "226 Successfully sent");
 }
