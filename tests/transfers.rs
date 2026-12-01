@@ -1420,24 +1420,23 @@ async fn cwd_is_answered_while_another_reply_fills_the_control_channel() {
     client.command("NOOP", "200 Successfully did nothing").await;
 }
 
-// RFC 959, section 4.1.1: QUIT closes the session at once "if file transfer is not in progress". A transfer
-// command still waiting for its data connection then never starts: it gets 426 before the 221, and the
-// backend never sees it, even when the client opens the data connection afterwards.
+// RFC 959, section 4.1.1: QUIT closes the session at once only "if file transfer is not in progress". A
+// transfer command answered with 150 and still waiting for its data connection has been accepted, so the
+// QUIT waits for it. Here the client never opens the data connection: the transfer gets its 425 once the
+// passive port's wait runs out, then the QUIT its 221, and the backend never sees the transfer.
 #[tokio::test(flavor = "multi_thread")]
-async fn quit_cancels_a_transfer_waiting_for_its_data_connection() {
+async fn quit_waits_for_a_transfer_whose_data_connection_never_opens() {
     initialize();
-    let mut client = Client::login().await;
+    let mut client = Client::login_to(HASTY_ADDR).await;
     let name = format!("{HELD}-download-quit-early.txt");
     let (_seen, _release) = probe(&name);
 
-    let addr = client.pasv().await;
+    client.pasv().await;
     client.command(&format!("RETR {name}"), "150 Sending data").await;
     client.send("QUIT").await;
-    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "425 Can't open data connection");
     assert_eq!(client.reply().await, "221 Bye!");
-    let data = tcp_pasv_connect(addr).await.unwrap();
-    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
-    assert!(untouched(&name), "the backend saw the cancelled download");
+    assert!(untouched(&name), "the backend saw a download whose data connection never opened");
 }
 
 // A NOOP sent during a transfer is answered after the transfer's final reply: answered at once, its 200 would
@@ -2300,4 +2299,56 @@ async fn a_transfer_in_progress_is_aborted_by_the_end_of_the_control_connection(
     closed_by_the_server(&mut client).await;
     assert_eq!(next(&mut seen).await, Seen::Ended(Err(std::io::ErrorKind::ConnectionAborted)));
     assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+}
+
+// A client may pipeline its next transfer and QUIT during a transfer: PASV, RETR and QUIT are all held
+// until the download ends, then handled one after the other. The RETR is queued before the client can open
+// the data connection the PASV's reply names, and the QUIT, handled right behind it, waits for that
+// transfer as for one in progress (RFC 959, section 4.1.1): the second download runs and gets its 226
+// before the 221.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_pipelined_behind_the_next_transfer_waits_for_it() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-before-pipelined-quit.txt");
+    let (_seen, release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    let mut data = tcp_pasv_connect(addr).await.unwrap();
+    let mut first = [0_u8; CONTENT.len() / 2];
+    tokio::time::timeout(PATIENCE, data.read_exact(&mut first)).await.unwrap().unwrap();
+
+    client.send("PASV\r\nRETR content.txt\r\nQUIT").await;
+    client.stat().await;
+    release.send(()).unwrap();
+    let rest = read_to_end(data).await;
+    assert_eq!(format!("{}{rest}", std::str::from_utf8(&first).unwrap()), CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    let next_addr = client.pasv_reply().await;
+    assert_eq!(client.reply().await, "150 Sending data");
+    assert_eq!(read_to_end(tcp_pasv_connect(next_addr).await.unwrap()).await, CONTENT);
+    assert_eq!(client.reply().await, "226 Successfully sent");
+    assert_eq!(client.reply().await, "221 Bye!");
+}
+
+// ABOR sent behind a QUIT that waits for a transfer still waiting for its data connection is answered at
+// once, as during a transfer: the transfer is cancelled with 426, the ABOR gets its 226, and the QUIT,
+// with no transfer left to wait for, its 221.
+#[tokio::test(flavor = "multi_thread")]
+async fn abor_behind_a_quit_waiting_for_a_transfer_cancels_the_transfer() {
+    initialize();
+    let mut client = Client::login().await;
+    let name = format!("{HELD}-download-abor-behind-quit.txt");
+    let (_seen, _release) = probe(&name);
+
+    let addr = client.pasv().await;
+    client.command(&format!("RETR {name}"), "150 Sending data").await;
+    client.send("QUIT\r\nABOR").await;
+    assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
+    assert_eq!(client.reply().await, "226 Closed data channel");
+    assert_eq!(client.reply().await, "221 Bye!");
+    let data = tcp_pasv_connect(addr).await.unwrap();
+    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+    assert!(untouched(&name), "the backend saw the cancelled download");
 }

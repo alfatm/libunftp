@@ -22,7 +22,7 @@ use crate::{
             middleware::ControlChanMiddleware,
             notify::EventDispatcherMiddleware,
         },
-        datachan::{CancelAbortedCallOnExit, DataTimeouts, abor_reply, transfer_aborted_reply},
+        datachan::{CancelAbortedCallOnExit, DataTimeouts, abor_reply},
         failed_logins::FailedLoginsCache,
         ftpserver::options::{FtpsRequired, PassiveHost, SiteCommandHandler, SiteMd5},
         session::SharedSession,
@@ -331,16 +331,14 @@ where
             let handler_msg = handler_msgs.pop_front();
             // The transfer that waited for its data connection as the command handled in this round was read.
             let mut queued_at_read: Option<u64> = None;
-            // The first held command, once no transfer is in progress any more.
+            // The first held command, once it waits for the session's transfer no more.
             let mut released: Option<Result<Event, ControlChanError>> = None;
             if handler_msg.is_none() && !held.is_empty() {
-                let mut session = shared_session.lock().await;
-                let release = held
-                    .front()
-                    .is_some_and(|first| !session.transfer_in_progress() || answered_during_a_transfer(&session, first));
+                let session = shared_session.lock().await;
+                let release = held.front().is_some_and(|first| !held_for_the_transfer(&session, first));
                 if release {
                     released = held.pop_front();
-                    queued_at_read = released.as_ref().and_then(|incoming| admit(&mut session, incoming));
+                    queued_at_read = session.queued_transfer_id();
                 }
             }
             let incoming = if handler_msg.is_some() {
@@ -360,17 +358,18 @@ where
                         match cmd {
                             Some(cmd_result) => {
                                 let incoming = cmd_result.flatten().map(Event::Command);
-                                let mut session = shared_session.lock().await;
-                                // Held when commands read before it are, too, so that it keeps its place.
-                                let hold = match session.transfer_in_progress() {
+                                let session = shared_session.lock().await;
+                                // Held when commands read before it are, too, so that it keeps its place, but
+                                // for ABOR and STAT while the transfer holds the commands back.
+                                let hold = match transfer_holds_commands(&session, &held) {
                                     true => !answered_during_a_transfer(&session, &incoming),
-                                    false => !held.is_empty(),
+                                    false => !held.is_empty() || held_for_the_transfer(&session, &incoming),
                                 };
                                 if hold {
                                     held.push_back(incoming);
                                     None
                                 } else {
-                                    queued_at_read = admit(&mut session, &incoming);
+                                    queued_at_read = session.queued_transfer_id();
                                     Some(incoming)
                                 }
                             }
@@ -438,9 +437,9 @@ where
                     }
 
                     let auth_tls = matches!(event, Event::Command(Command::Auth { protocol: AuthParam::Tls }));
-                    // ABOR and STAT without a path are answered during a transfer anyway, the TLS handshake
-                    // follows the reply to AUTH TLS at once, and QUIT cancelled the transfer it found waiting.
-                    let answered_anyway = auth_tls || matches!(event, Event::Command(Command::Abor | Command::Stat { path: None } | Command::Quit));
+                    // ABOR and STAT without a path are answered during a transfer anyway, and the TLS
+                    // handshake follows the reply to AUTH TLS at once.
+                    let answered_anyway = auth_tls || matches!(event, Event::Command(Command::Abor | Command::Stat { path: None }));
                     let waits_for_transfer = queued_at_read.filter(|_| !answered_anyway);
                     let late_reply = !transfer_reply && matches!(event, Event::InternalMsg(_));
 
@@ -636,28 +635,41 @@ fn ends_reading(held: &Result<Event, ControlChanError>) -> bool {
     }
 }
 
-/// Readies the session for `incoming`, which the loop handles next, under the lock that found it is not to
-/// wait for a transfer's end, and returns the transfer that waits for its data connection, if any.
+/// Tells if `incoming`, a command read or held, is to wait for the session's transfer to end: any but ABOR
+/// and STAT without a path while the transfer is in progress ([`answered_during_a_transfer`]), and QUIT
+/// while a transfer command waits for its data connection too.
 ///
-/// QUIT is answered at once when no transfer is in progress (RFC 959, section 4.1.1). A transfer command
-/// still waiting for its data connection then never starts: it ends abnormally, with 426 before the 221,
-/// and a data connection opened for it later is closed. Done under the lock that found no transfer in
-/// progress, so the data connection cannot open in between and leave the transfer running under a closed
-/// session.
-fn admit<Storage, User>(session: &mut Session<Storage, User>, incoming: &Result<Event, ControlChanError>) -> Option<u64>
+/// RFC 959, section 4.1.1: QUIT "terminates a USER and if file transfer is not in progress, the server
+/// closes the control connection. If file transfer is in progress, the connection will remain open for
+/// result response and the server will then close it." A transfer command answered with 150 has been
+/// accepted, and a client may well send QUIT right behind it, before it opens the data connection, or
+/// before the server's PORT connection opens; a QUIT held during an earlier transfer is released right
+/// behind the next transfer command held with it, before the client can open that command's data
+/// connection. The QUIT waits for that transfer to run and end, or for its data connection to be given
+/// up, with 425, as the client does not open it in time.
+fn held_for_the_transfer<Storage, User>(session: &Session<Storage, User>, incoming: &Result<Event, ControlChanError>) -> bool
 where
     User: UserDetail + 'static,
     Storage: StorageBackend<User> + 'static,
     Storage::Metadata: Metadata,
 {
-    let queued = session.queued_transfer_id();
-    if matches!(incoming, Ok(Event::Command(Command::Quit))) {
-        let cancelled = session.cancel_queued_transfer();
-        if cancelled {
-            session.replies_first.push(transfer_aborted_reply());
-        }
+    match incoming {
+        Ok(Event::Command(Command::Quit)) => session.transfer.is_some(),
+        incoming => session.transfer_in_progress() && !answered_during_a_transfer(session, incoming),
     }
-    queued
+}
+
+/// Tells if the session's transfer holds back every command read now but ABOR and STAT without a path:
+/// while it is in progress, and while its command waits for the data connection with a QUIT waiting for
+/// it first in `held`. ABOR then aborts the transfer the QUIT waits for, at once.
+fn transfer_holds_commands<Storage, User>(session: &Session<Storage, User>, held: &VecDeque<Result<Event, ControlChanError>>) -> bool
+where
+    User: UserDetail + 'static,
+    Storage: StorageBackend<User> + 'static,
+    Storage::Metadata: Metadata,
+{
+    let quit_waits = held.front().is_some_and(|first| matches!(first, Ok(Event::Command(Command::Quit))));
+    session.transfer_in_progress() || (quit_waits && session.queued_transfer_id().is_some())
 }
 
 /// The reply to a storage backend's error: its kind's code, with the text the backend set

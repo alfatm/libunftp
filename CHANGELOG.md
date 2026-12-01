@@ -88,9 +88,10 @@
   transfer is; it was answered at once, ahead of the transfer's reply (a `227` to `PASV` before the `226`). A command
   whose reply comes from a task of its own (`SIZE`, `MDTM`, `MD5`, `DELE`, `MKD`, `RNFR` and the like) is caught when
   that reply arrives during the transfer. `ABOR` and `STAT` without a path are still answered at once.
-- libunftp: `QUIT` sent while a transfer command waits for its data connection cancels that transfer, answered with
-  `426` before the `221`, rather than leaving it to start under a closed session if the data connection opened as
-  `QUIT` was handled.
+- libunftp: `QUIT` sent while a transfer command waits for its data connection waits for that transfer, as during a
+  transfer (RFC 959, section 4.1.1): the transfer runs once the data connection opens, or gets `425` once its wait
+  runs out, and the `221` follows its reply. `ABOR` sent behind such a `QUIT` cancels the transfer at once. A
+  `QUIT` pipelined behind the next transfer command during a transfer used to cancel that next transfer with `426`.
 - libunftp: Close an idle session with `421 Session timed out. Closing control connection` (RFC 959, section 4.2),
   rather than with `221`, the reply to `QUIT`.
 - libunftp: Answer `CWD`, `RMD`, `RNTO` and `QUIT` when the reply of a command answered from a task of its own
