@@ -2369,7 +2369,8 @@ async fn quit_pipelined_behind_the_next_transfer_waits_for_it() {
 
 // ABOR sent behind a QUIT that waits for a transfer still waiting for its data connection is answered at
 // once, as during a transfer: the transfer is cancelled with 426, the ABOR gets its 226, and the QUIT,
-// with no transfer left to wait for, its 221.
+// with no transfer left to wait for, its 221. The session's end then closes the passive port before the
+// control connection, so the data connection the client opens afterwards is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn abor_behind_a_quit_waiting_for_a_transfer_cancels_the_transfer() {
     initialize();
@@ -2383,7 +2384,8 @@ async fn abor_behind_a_quit_waiting_for_a_transfer_cancels_the_transfer() {
     assert_eq!(client.reply().await, "426 Connection closed; transfer aborted");
     assert_eq!(client.reply().await, "226 Closed data channel");
     assert_eq!(client.reply().await, "221 Bye!");
-    let data = tcp_pasv_connect(addr).await.unwrap();
-    assert_eq!(read_to_end(data).await, "", "the data connection is closed");
+    closed_by_the_server(&mut client).await;
+    let late = TcpStream::connect(addr).await.map(|_| ()).map_err(|err| err.kind());
+    assert_eq!(late, Err(std::io::ErrorKind::ConnectionRefused), "the passive port is still open");
     assert!(untouched(&name), "the backend saw the cancelled download");
 }
